@@ -49,9 +49,13 @@ jobs:
       key_password: ${{ steps.gen.outputs.key_password }}
     steps:
       - name: Generate temporary keystore
-        if: github.event_name == 'pull_request' || secrets.KEYSTORE == ''
         id: gen
+        env:
+          PROD_KEYSTORE: ${{ secrets.KEYSTORE }}
         run: |
+          if [ "${{ github.event_name }}" != "pull_request" ] && [ -n "$PROD_KEYSTORE" ]; then
+            exit 0
+          fi
           KEYSTORE_PASSWORD=$(openssl rand -hex 32)
           KEY_PASSWORD=$(openssl rand -hex 32)
           echo "keystore_password=$KEYSTORE_PASSWORD" >> $GITHUB_OUTPUT
@@ -70,7 +74,7 @@ jobs:
           echo "keystore=$(base64 -w 0 pr-key.jks)" >> $GITHUB_OUTPUT
 
       - name: Extract certificate hash and size
-        if: github.event_name == 'pull_request' || secrets.KEYSTORE == ''
+        if: steps.gen.outputs.keystore != ''
         id: extract
         env:
           STORE_PASS: ${{ steps.gen.outputs.keystore_password }}
@@ -99,7 +103,7 @@ jobs:
       # the manager agree. Without this step the second slot would stay empty
       # and the kernel would refuse to recognise the manager.
       - name: Extract release certificate hash and size
-        if: github.event_name != 'pull_request' && secrets.KEYSTORE != ''
+        if: steps.gen.outputs.keystore == ''
         id: extract-release
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE }}
@@ -195,7 +199,7 @@ jobs:
           fetch-depth: 0
 
       - name: Write key
-        if: github.event_name != 'pull_request' && secrets.KEYSTORE != ''
+        if: needs.generate-key.outputs.keystore == ''
         run: |
           {
             echo KEYSTORE_PASSWORD='${{ secrets.KEYSTORE_PASSWORD }}'
@@ -206,7 +210,7 @@ jobs:
           echo "${{ secrets.KEYSTORE }}" | base64 -d > key.jks
 
       - name: Write PR key
-        if: github.event_name == 'pull_request' || secrets.KEYSTORE == ''
+        if: needs.generate-key.outputs.keystore != ''
         env:
           PR_KEYSTORE: ${{ needs.generate-key.outputs.keystore }}
           PR_KEYSTORE_PASSWORD: ${{ needs.generate-key.outputs.keystore_password }}
