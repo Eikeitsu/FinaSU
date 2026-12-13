@@ -202,9 +202,8 @@ static int hook_selinux_android_setcontext(uid_t uid, bool is_system_server,
 
   if (!zn_hyos_in_child()) return rc;
 
-  uninstall_hooks();
-
   if (rc == 0) {
+    uninstall_hooks();
     dispatch_app_specialized(seinfo, pkgname);
   } else {
     LOGW("zn_hyos: selinux_android_setcontext failed (%d)", rc);
