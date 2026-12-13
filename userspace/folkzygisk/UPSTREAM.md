@@ -27,7 +27,8 @@ code is imported by this integration.
   Vendored under loader/src/external/plti with its BSD-3-Clause LICENSE.
   Some source comments additionally attribute AGPL code to CSOLoader.
 - Dobby: https://github.com/jmpews/Dobby
-  commit `5dfc8546954ce3b3198132ab13fddb89ee92cdd7`.
+  commit `0932d69c320e786672361ab53825ba8f4245e9d3`
+  (last known-good before the broken CodeMemBuffer migration).
   Vendored under loader/src/external/dobby with its Apache-2.0 LICENSE.
   Used for ZN `inlineHook` / `inlineUnhook` (static-linked into libzygisk).
 - xz-embedded: https://github.com/tukaani-project/xz-embedded (0BSD).
