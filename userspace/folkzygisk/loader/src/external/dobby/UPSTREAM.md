@@ -10,3 +10,10 @@ Local changes:
 - Keep `Makefile` tracked (`!Makefile` in `.gitignore`).
 - `closure_bridge_arm64.asm`: use GOT ADRP/LDR on Android so NDK
   Clang accepts the external `common_closure_bridge_handler` relocation.
+- Drop unused missing `core/arch/Cpu.h` include from
+  `code-patch-tool-posix.cc`; add a thin `Cpu.h` shim that includes
+  `CpuRegister.h` for remaining arm/x86 includes.
+- Align `RuntimeModule` field use to `base` (ProcessRuntime + ELF
+  symbol resolver) and compare `MemRange` via `start()`.
+- Break `common.h` ↔ `platform.h` include cycle in `os_arch_features.h`
+  by using `mprotect`/`sysconf` directly for Android.
