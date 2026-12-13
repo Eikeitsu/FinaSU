@@ -25,7 +25,8 @@ struct ZygiskNextAPI {
   struct ZnSymbolResolver *(*newSymbolResolver)(const char *path, void *base_addr);
   void (*freeSymbolResolver)(struct ZnSymbolResolver *resolver);
   void *(*getBaseAddress)(struct ZnSymbolResolver *resolver);
-  void *(*symbolLookup)(struct ZnSymbolResolver *resolver, const char *name, bool prefix, size_t *size);
+  void *(*symbolLookup)(struct ZnSymbolResolver *resolver, const char *name, bool prefix,
+                        size_t *size);
   void (*forEachSymbols)(struct ZnSymbolResolver *resolver,
                          bool (*callback)(const char *name, void *addr, size_t size, void *data),
                          void *data);

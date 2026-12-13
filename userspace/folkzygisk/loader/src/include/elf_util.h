@@ -1,6 +1,9 @@
 #ifndef ELF_UTIL_H
 #define ELF_UTIL_H
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <link.h>
 #include <sys/types.h>
 
@@ -46,6 +49,14 @@ typedef struct {
 
   ElfW(Sym) **symtabs_;
   size_t symtabs_count_;
+
+  uint8_t *debugdata;
+  size_t debugdata_size;
+  ElfW(Ehdr) *debug_header;
+  ElfW(Sym) *debug_symtab_start;
+  size_t debug_symtab_count;
+  const char *debug_strtab;
+  size_t debug_strtab_size;
 } ElfImg;
 
 void ElfImg_destroy(ElfImg *img);
@@ -60,4 +71,12 @@ ElfW(Addr) getSymbAddressByPrefix(ElfImg *img, const char *prefix);
 
 void *getSymbValueByPrefix(ElfImg *img, const char *prefix);
 
-#endif /* ELF_UTIL_H */
+bool getSymbInfo(ElfImg *img, const char *name, bool prefix, void **addr, size_t *size);
+
+void forEachSymb(ElfImg *img,
+                 bool (*callback)(const char *name, void *addr, size_t size, void *data),
+                 void *data);
+
+uintptr_t elf_phdr_ehdr_addr(const struct dl_phdr_info *info);
+
+#endif

@@ -293,6 +293,16 @@ static void parse_zn_manifest(struct Context *restrict context, const char *mod_
 
     if (target[0] == '\0' || !lib || lib[0] == '\0') continue;
 
+    char stored_target[PATH_MAX];
+    if (match_by_path) {
+      if (!realpath(target, stored_target)) {
+        LOGW("Skipping unresolved zn path target: %s", target);
+        continue;
+      }
+    } else {
+      snprintf(stored_target, sizeof(stored_target), "%s", target);
+    }
+
     char expanded_lib[PATH_MAX];
     expand_module_id(lib, mod_name, expanded_lib, sizeof(expanded_lib));
 
@@ -342,7 +352,7 @@ static void parse_zn_manifest(struct Context *restrict context, const char *mod_
 
     struct ZnModule *entry = &context->zn_modules[context->zn_len];
     entry->mod_name = strdup(mod_name);
-    entry->target = strdup(target);
+    entry->target = strdup(stored_target);
     entry->match_by_path = match_by_path;
     entry->has_companion = has_companion;
     entry->lib_path = strdup(resolved_lib);
@@ -360,7 +370,7 @@ static void parse_zn_manifest(struct Context *restrict context, const char *mod_
 
     context->zn_len++;
     LOGI("Registered zn module \"%s\" (%s=%s%s -> %s)", mod_name,
-         match_by_path ? "path" : "name", target,
+         match_by_path ? "path" : "name", stored_target,
          has_companion ? " companion" : "", resolved_lib);
   }
 
@@ -1070,14 +1080,20 @@ void zygiskd_start(char *restrict argv[]) {
           break;
         }
 
-        const char *base = strrchr(program, '/');
-        base = base ? base + 1 : program;
+        char resolved_program[PATH_MAX];
+        const char *prog = program;
+        if (realpath(program, resolved_program)) {
+          prog = resolved_program;
+        }
+
+        const char *base = strrchr(prog, '/');
+        base = base ? base + 1 : prog;
 
         size_t match_count = 0;
         for (size_t i = 0; i < context.zn_len; i++) {
           struct ZnModule *zm = &context.zn_modules[i];
           bool matched = zm->match_by_path
-              ? (strcmp(program, zm->target) == 0)
+              ? (strcmp(prog, zm->target) == 0)
               : (strcmp(base, zm->target) == 0);
           if (matched) match_count++;
         }
@@ -1088,7 +1104,7 @@ void zygiskd_start(char *restrict argv[]) {
         for (size_t i = 0; i < context.zn_len; i++) {
           struct ZnModule *zm = &context.zn_modules[i];
           bool matched = zm->match_by_path
-              ? (strcmp(program, zm->target) == 0)
+              ? (strcmp(prog, zm->target) == 0)
               : (strcmp(base, zm->target) == 0);
           if (!matched) continue;
 

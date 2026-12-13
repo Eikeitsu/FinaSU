@@ -524,8 +524,14 @@ static bool ensure_daemon_created(bool is_64bit) {
 static bool match_zn_target(const char *program, bool *is_64bit) {
   if (!program || program[0] != '/') return false;
 
-  const char *base = strrchr(program, '/');
-  base = base ? base + 1 : program;
+  char resolved_program[PATH_MAX];
+  const char *prog = program;
+  if (realpath(program, resolved_program)) {
+    prog = resolved_program;
+  }
+
+  const char *base = strrchr(prog, '/');
+  base = base ? base + 1 : prog;
 
   DIR *dir = opendir("/data/adb/modules");
   if (!dir) return false;
@@ -569,8 +575,18 @@ static bool match_zn_target(const char *program, bool *is_64bit) {
       if (*p == '\0' || *p == '\r' || *p == '\n') continue;
       *p = '\0';
 
-      if ((by_path && strcmp(program, target) == 0) ||
-          (!by_path && strcmp(base, target) == 0)) {
+      bool hit = false;
+      if (by_path) {
+        char resolved_target[PATH_MAX];
+        if (realpath(target, resolved_target)) {
+          hit = strcmp(prog, resolved_target) == 0;
+        } else {
+          hit = strcmp(prog, target) == 0 || strcmp(program, target) == 0;
+        }
+      } else {
+        hit = strcmp(base, target) == 0;
+      }
+      if (hit) {
         matched = true;
         break;
       }
@@ -582,7 +598,8 @@ static bool match_zn_target(const char *program, bool *is_64bit) {
   closedir(dir);
   if (!matched) return false;
 
-  int fd = open(program, O_RDONLY | O_CLOEXEC);
+  int fd = open(prog, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) fd = open(program, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
 
   unsigned char ident[EI_NIDENT];
@@ -1101,12 +1118,14 @@ void init_monitor() {
           long p = strtol(de->d_name, &end, 10);
           if (!end || *end != '\0' || p <= 1) continue;
 
-          char exe_link[64], exe_buf[PATH_MAX];
+          char exe_link[64], exe_buf[PATH_MAX], exe_real[PATH_MAX];
           snprintf(exe_link, sizeof(exe_link), "/proc/%ld/exe", p);
           ssize_t n = readlink(exe_link, exe_buf, sizeof(exe_buf) - 1);
           if (n <= 0) continue;
           exe_buf[n] = '\0';
-          if (strcmp(exe_buf, "/system_ext/bin/hyos_spawner") != 0) continue;
+          const char *exe = exe_buf;
+          if (realpath(exe_buf, exe_real)) exe = exe_real;
+          if (strcmp(exe, "/system_ext/bin/hyos_spawner") != 0) continue;
 
           char stat_path[64], stat_buf[256];
           snprintf(stat_path, sizeof(stat_path), "/proc/%ld/stat", p);

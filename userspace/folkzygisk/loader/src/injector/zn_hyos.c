@@ -1,6 +1,8 @@
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <link.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -11,6 +13,8 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "dobby.h"
+#include "elf_util.h"
 #include "logging.h"
 #include "plti.h"
 #include "zn_hyos.h"
@@ -27,7 +31,10 @@ struct hook_site {
   void *original;
 };
 
+static pthread_mutex_t g_hyos_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static bool g_hyos_active = false;
+static bool g_hyos_registration_open = false;
 static bool g_hooks_installed = false;
 static bool g_hyos_fired = false;
 static pid_t g_spawner_pid = -1;
@@ -42,26 +49,44 @@ static struct hook_site g_hook_sites[MAX_HOOK_SITES];
 static size_t g_hook_site_count = 0;
 
 static selinux_setcontext_fn g_orig_setcontext = NULL;
+static void *g_inline_setcontext_target = NULL;
 
 static pid_t current_raw_pid(void) {
   return (pid_t)syscall(SYS_getpid);
 }
 
 bool zn_hyos_in_child(void) {
-  return g_spawner_pid > 0 && current_raw_pid() != g_spawner_pid;
+  pthread_mutex_lock(&g_hyos_lock);
+  pid_t spawner = g_spawner_pid;
+  pthread_mutex_unlock(&g_hyos_lock);
+  return spawner > 0 && current_raw_pid() != spawner;
 }
 
 static int hyos_register_module(const void *module) {
-  if (!g_hyos_active || !module) return ZN_FAILED;
-  if (g_hyos_module_count >= MAX_HYOS_MODULES) return ZN_FAILED;
+  if (!module) return ZN_FAILED;
+
+  pthread_mutex_lock(&g_hyos_lock);
+  if (!g_hyos_active || !g_hyos_registration_open) {
+    pthread_mutex_unlock(&g_hyos_lock);
+    return ZN_FAILED;
+  }
+  if (g_hyos_module_count >= MAX_HYOS_MODULES) {
+    pthread_mutex_unlock(&g_hyos_lock);
+    return ZN_FAILED;
+  }
 
   const struct ZygiskNextHyosModule *mod = (const struct ZygiskNextHyosModule *)module;
   if (mod->target_api_version < 1 || mod->target_api_version > ZYGISK_NEXT_HYOS_API_VERSION) {
+    pthread_mutex_unlock(&g_hyos_lock);
     return ZN_FAILED;
   }
-  if (!mod->onAppSpecialized) return ZN_FAILED;
+  if (!mod->onAppSpecialized) {
+    pthread_mutex_unlock(&g_hyos_lock);
+    return ZN_FAILED;
+  }
 
   g_hyos_modules[g_hyos_module_count++] = *mod;
+  pthread_mutex_unlock(&g_hyos_lock);
   return ZN_SUCCESS;
 }
 
@@ -71,27 +96,29 @@ static const struct ZygiskNextRuntime g_hyos_runtime = {
   .registerModule = hyos_register_module,
 };
 
-/*
- * Hooks are installed in the spawner. Every child inherits them, so each child
- * removes its own copies once it has been specialized, using the original
- * pointers saved at install time.
- */
 static void restore_child_hooks(void) {
-  if (!g_hooks_installed || !g_hyos_plti_ready) return;
+  if (!g_hooks_installed) return;
   g_hooks_installed = false;
 
-  for (size_t i = 0; i < g_hook_site_count; i++) {
-    struct hook_site *site = &g_hook_sites[i];
-    if (site->original) {
-      plti_remove_hook(&g_hyos_plti, site->lib_name, site->symbol, &site->original);
-    }
-    free(site->lib_name);
-    site->lib_name = NULL;
+  if (g_inline_setcontext_target) {
+    DobbyDestroy(g_inline_setcontext_target);
+    g_inline_setcontext_target = NULL;
   }
-  g_hook_site_count = 0;
 
-  plti_deinit(&g_hyos_plti);
-  g_hyos_plti_ready = false;
+  if (g_hyos_plti_ready) {
+    for (size_t i = 0; i < g_hook_site_count; i++) {
+      struct hook_site *site = &g_hook_sites[i];
+      if (site->original) {
+        plti_remove_hook(&g_hyos_plti, site->lib_name, site->symbol, &site->original);
+      }
+      free(site->lib_name);
+      site->lib_name = NULL;
+    }
+    g_hook_site_count = 0;
+
+    plti_deinit(&g_hyos_plti);
+    g_hyos_plti_ready = false;
+  }
 }
 
 static bool install_site_hook(const char *lib, const char *symbol, void *handler, void **original) {
@@ -127,7 +154,6 @@ static bool is_spawner_cmdline(const char *name) {
   return len >= slen && strcmp(name + len - slen, suffix) == 0;
 }
 
-/* Reads argv[0] from /proc/self/cmdline; the spawner rewrites it before setcontext. */
 static bool read_process_name(char *buf, size_t size) {
   if (!buf || size == 0) return false;
   int fd;
@@ -148,8 +174,18 @@ static bool read_process_name(char *buf, size_t size) {
 }
 
 static void dispatch_app_specialized(const char *seinfo, const char *pkgname) {
-  if (g_hyos_fired || g_hyos_module_count == 0) return;
+  struct ZygiskNextHyosModule modules[MAX_HYOS_MODULES];
+  size_t module_count = 0;
+
+  pthread_mutex_lock(&g_hyos_lock);
+  if (g_hyos_fired || g_hyos_module_count == 0) {
+    pthread_mutex_unlock(&g_hyos_lock);
+    return;
+  }
   g_hyos_fired = true;
+  module_count = g_hyos_module_count;
+  memcpy(modules, g_hyos_modules, module_count * sizeof(modules[0]));
+  pthread_mutex_unlock(&g_hyos_lock);
 
   char process_buf[256] = { 0 };
   char package_buf[256] = { 0 };
@@ -180,23 +216,18 @@ static void dispatch_app_specialized(const char *seinfo, const char *pkgname) {
   };
 
   LOGI("zn_hyos: specialize process=%s package=%s modules=%zu",
-       process_buf, package_buf, g_hyos_module_count);
-  for (size_t i = 0; i < g_hyos_module_count; i++) {
-    if (g_hyos_modules[i].onAppSpecialized) {
-      g_hyos_modules[i].onAppSpecialized(&args);
+       process_buf, package_buf, module_count);
+  for (size_t i = 0; i < module_count; i++) {
+    if (modules[i].onAppSpecialized) {
+      modules[i].onAppSpecialized(&args);
     }
   }
 }
 
-/*
- * The original call applies uid, gid, groups and the app SELinux context. The
- * callback is dispatched only after that succeeds, matching the HyOS contract.
- */
 static int hook_selinux_android_setcontext(uid_t uid, bool is_system_server,
                                            const char *seinfo, const char *pkgname) {
-  int rc = g_orig_setcontext
-      ? g_orig_setcontext(uid, is_system_server, seinfo, pkgname)
-      : -1;
+  selinux_setcontext_fn orig = g_orig_setcontext;
+  int rc = orig ? orig(uid, is_system_server, seinfo, pkgname) : -1;
 
   if (!zn_hyos_in_child()) return rc;
 
@@ -214,26 +245,27 @@ struct phdr_hook_ctx {
   bool setcontext_hooked;
 };
 
+static bool is_hyos_spawner_image(const char *name) {
+  if (!name || name[0] == '\0') return true;
+  if (strcmp(name, "/system_ext/bin/hyos_spawner") == 0) return true;
+  if (strcmp(name, "hyos_spawner") == 0) return true;
+  size_t len = strlen(name);
+  const char suffix[] = "/hyos_spawner";
+  size_t slen = sizeof(suffix) - 1;
+  return len >= slen && strcmp(name + len - slen, suffix) == 0;
+}
+
 static int phdr_install_cb(struct dl_phdr_info *info, size_t size, void *data) {
   (void)size;
   struct phdr_hook_ctx *ctx = (struct phdr_hook_ctx *)data;
-  if (!info || !info->dlpi_name || info->dlpi_addr == 0) return 0;
+  if (!info || info->dlpi_addr == 0) return 0;
+  if (ctx->setcontext_hooked) return 1;
 
-  const char *name = info->dlpi_name;
-  if (name[0] == '\0') {
-    name = "/system_ext/bin/hyos_spawner";
-  }
+  const char *name = info->dlpi_name ? info->dlpi_name : "";
+  if (!is_hyos_spawner_image(name)) return 0;
+  if (name[0] == '\0') name = "/system_ext/bin/hyos_spawner";
 
-  if (strstr(name, "libzygisk.so") != NULL) return 0;
-
-  uintptr_t ehdr_addr = (uintptr_t)info->dlpi_addr;
-  for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
-    if (info->dlpi_phdr[i].p_type == PT_LOAD && info->dlpi_phdr[i].p_offset == 0) {
-      ehdr_addr += (uintptr_t)info->dlpi_phdr[i].p_vaddr;
-      break;
-    }
-  }
-
+  uintptr_t ehdr_addr = elf_phdr_ehdr_addr(info);
   if (!plti_add_manual_lib(&g_hyos_plti, name, ehdr_addr)) {
     return 0;
   }
@@ -243,41 +275,114 @@ static int phdr_install_cb(struct dl_phdr_info *info, size_t size, void *data) {
                         (void *)hook_selinux_android_setcontext, &orig)) {
     if (orig && !g_orig_setcontext) g_orig_setcontext = (selinux_setcontext_fn)orig;
     ctx->setcontext_hooked = true;
+    LOGI("hyos: hooked selinux_android_setcontext via PLT in %s", name);
+    return 1;
   }
 
   return 0;
 }
 
+static void *resolve_setcontext_addr(void) {
+  void *handle = dlopen("libselinux.so", RTLD_NOW | RTLD_NOLOAD);
+  if (!handle) handle = dlopen("libselinux.so", RTLD_NOW);
+  if (handle) {
+    void *sym = dlsym(handle, "selinux_android_setcontext");
+    if (sym) return sym;
+  }
+
+  ElfImg *img = ElfImg_create("libselinux.so", NULL);
+  if (!img) return NULL;
+  void *addr = NULL;
+  size_t size = 0;
+  if (!getSymbInfo(img, "selinux_android_setcontext", false, &addr, &size)) {
+    addr = NULL;
+  }
+  ElfImg_destroy(img);
+  return addr;
+}
+
+static bool install_inline_setcontext_hook(void) {
+  void *target = resolve_setcontext_addr();
+  if (!target) {
+    LOGW("hyos: selinux_android_setcontext symbol not found for inline hook");
+    return false;
+  }
+
+  void *orig = NULL;
+  if (DobbyHook(target, (void *)hook_selinux_android_setcontext, &orig) != 0) {
+    LOGE("hyos: DobbyHook(selinux_android_setcontext) failed");
+    return false;
+  }
+
+  g_orig_setcontext = (selinux_setcontext_fn)orig;
+  g_inline_setcontext_target = target;
+  LOGI("hyos: hooked selinux_android_setcontext via inline at %p", target);
+  return true;
+}
+
 void zn_hyos_init(void) {
+  pthread_mutex_lock(&g_hyos_lock);
   g_spawner_pid = current_raw_pid();
   g_hyos_active = true;
+  g_hyos_registration_open = true;
+  pthread_mutex_unlock(&g_hyos_lock);
 }
 
 bool zn_hyos_is_active(void) {
-  return g_hyos_active;
+  pthread_mutex_lock(&g_hyos_lock);
+  bool active = g_hyos_active;
+  pthread_mutex_unlock(&g_hyos_lock);
+  return active;
 }
 
 const struct ZygiskNextRuntime *zn_hyos_get_runtime(void) {
-  if (!g_hyos_active) return NULL;
+  if (!zn_hyos_is_active()) return NULL;
   return &g_hyos_runtime;
 }
 
 void zn_hyos_install_hooks(void) {
-  if (!g_hyos_active || g_hyos_module_count == 0 || g_hooks_installed) return;
-
-  if (!plti_init(&g_hyos_plti)) {
-    LOGE("hyos: plti_init failed");
+  pthread_mutex_lock(&g_hyos_lock);
+  if (!g_hyos_active || g_hyos_module_count == 0 || g_hooks_installed) {
+    g_hyos_registration_open = false;
+    pthread_mutex_unlock(&g_hyos_lock);
     return;
   }
-  g_hyos_plti_ready = true;
+  size_t module_count = g_hyos_module_count;
+  g_hyos_registration_open = false;
+  pthread_mutex_unlock(&g_hyos_lock);
 
-  struct phdr_hook_ctx ctx = { 0 };
-  dl_iterate_phdr(phdr_install_cb, &ctx);
+  bool hooked = false;
 
-  if (!ctx.setcontext_hooked) {
-    LOGW("hyos: selinux_android_setcontext hook not installed");
+  if (plti_init(&g_hyos_plti)) {
+    g_hyos_plti_ready = true;
+    struct phdr_hook_ctx ctx = { 0 };
+    dl_iterate_phdr(phdr_install_cb, &ctx);
+    hooked = ctx.setcontext_hooked;
   } else {
-    LOGI("hyos: installed setcontext hook for %zu module(s)", g_hyos_module_count);
+    LOGE("hyos: plti_init failed");
   }
-  g_hooks_installed = true;
+
+  if (!hooked) {
+    LOGW("hyos: PLT setcontext hook missed, trying inline");
+    hooked = install_inline_setcontext_hook();
+  }
+
+  pthread_mutex_lock(&g_hyos_lock);
+  if (!hooked) {
+    LOGW("hyos: selinux_android_setcontext hook not installed");
+    if (g_hyos_plti_ready) {
+      for (size_t i = 0; i < g_hook_site_count; i++) {
+        free(g_hook_sites[i].lib_name);
+        g_hook_sites[i].lib_name = NULL;
+      }
+      g_hook_site_count = 0;
+      plti_deinit(&g_hyos_plti);
+      g_hyos_plti_ready = false;
+    }
+    g_hooks_installed = false;
+  } else {
+    LOGI("hyos: installed setcontext hook for %zu module(s)", module_count);
+    g_hooks_installed = true;
+  }
+  pthread_mutex_unlock(&g_hyos_lock);
 }

@@ -33,13 +33,18 @@ INJECTOR_SRCS = src/injector/cpp_strings.c src/injector/entry.c \
 				src/injector/zn_api.c src/injector/zn_hyos.c
 PTRACER_SRCS = src/ptracer/main.c src/ptracer/monitor.c src/ptracer/ptracer.c \
 			   src/ptracer/remote_csoloader.c src/ptracer/utils.c
+XZ_SRCS = src/external/xz-embedded/xz_crc32.c \
+		  src/external/xz-embedded/xz_dec_lzma2.c \
+		  src/external/xz-embedded/xz_dec_stream.c
 
 COMMON_OBJS = $(patsubst src/common/%.c,$(OBJ_DIR)/common/%.o,$(COMMON_SRCS))
 INJECTOR_OBJS = $(patsubst src/injector/%.c,$(OBJ_DIR)/injector/%.o,$(INJECTOR_SRCS))
 PTRACER_OBJS = $(patsubst src/ptracer/%.c,$(OBJ_DIR)/ptracer/%.o,$(PTRACER_SRCS))
+XZ_OBJS = $(patsubst src/external/xz-embedded/%.c,$(OBJ_DIR)/xz/%.o,$(XZ_SRCS))
 
 PLTI_LIB = $(BUILD_DIR)/obj/$(BUILD_TYPE)/plti/$(ARCH)/libplti.a
 CSOLOADER_LIB = $(BUILD_DIR)/obj/$(BUILD_TYPE)/csoloader/$(ARCH)/libcsoloader.a
+DOBBY_LIB = $(BUILD_DIR)/obj/$(BUILD_TYPE)/dobby/$(ARCH)/libdobby.a
 
 LIBCOMMON = $(OBJ_DIR)/libcommon.a
 LIBZYGISK = $(OBJ_DIR)/libzygisk.so
@@ -49,9 +54,12 @@ LIBPTRACE_STRIPPED = $(OBJ_DIR)/stripped/libzygisk_ptrace.so
 
 PLTI_DIR = src/external/plti
 CSOLOADER_DIR = src/external/csoloader
+DOBBY_DIR = src/external/dobby
+XZ_DIR = src/external/xz-embedded
 
-COMMON_INCLUDES = -Isrc/include -I../include
-INJECTOR_INCLUDES = -Isrc/include -I../include -I$(PLTI_DIR)/src -I$(CSOLOADER_DIR)/include
+COMMON_INCLUDES = -Isrc/include -I../include -I$(XZ_DIR)
+INJECTOR_INCLUDES = -Isrc/include -I../include -I$(PLTI_DIR)/src -I$(CSOLOADER_DIR)/include \
+					-I$(DOBBY_DIR)/include -I$(XZ_DIR)
 
 .PHONY: all arch clean
 
@@ -69,6 +77,7 @@ clean:
 	rm -rf $(BUILD_DIR)/obj/$(BUILD_TYPE)/loader
 	rm -rf $(BUILD_DIR)/obj/$(BUILD_TYPE)/plti
 	rm -rf $(BUILD_DIR)/obj/$(BUILD_TYPE)/csoloader
+	rm -rf $(BUILD_DIR)/obj/$(BUILD_TYPE)/dobby
 
 $(PLTI_LIB):
 	@mkdir -p $(dir $@)
@@ -82,10 +91,21 @@ $(CSOLOADER_LIB):
 		NDK_PATH=$(NDK_PATH) API_LEVEL=$(API_LEVEL)                   \
 		out=$(BUILD_DIR)/obj/$(BUILD_TYPE)/csoloader/$(ARCH)
 
+$(DOBBY_LIB):
+	@mkdir -p $(dir $@)
+	$(MAKE) -C $(DOBBY_DIR) BUILD_TYPE=$(BUILD_TYPE) ARCH=$(ARCH) \
+		NDK_PATH=$(NDK_PATH) API_LEVEL=$(API_LEVEL)               \
+		out=$(BUILD_DIR)/obj/$(BUILD_TYPE)/dobby/$(ARCH)
+
 $(OBJ_DIR)/common/%.o: src/common/%.c ../include/folkzygisk_paths.h
 	@mkdir -p $(dir $@)
 	$(CC_ARCH) $(NDK_CFLAGS) $(LOADER_CFLAGS) $(TYPE_CFLAGS) \
 		$(COMMON_INCLUDES) -fPIC -c $< -o $@
+
+$(OBJ_DIR)/xz/%.o: src/external/xz-embedded/%.c
+	@mkdir -p $(dir $@)
+	$(CC_ARCH) $(NDK_CFLAGS) $(LOADER_CFLAGS) $(TYPE_CFLAGS) \
+		-I$(XZ_DIR) -fPIC -c $< -o $@
 
 $(OBJ_DIR)/injector/%.o: src/injector/%.c ../include/folkzygisk_paths.h
 	@mkdir -p $(dir $@)
@@ -97,16 +117,16 @@ $(OBJ_DIR)/ptracer/%.o: src/ptracer/%.c ../include/folkzygisk_paths.h
 	$(CC_ARCH) $(NDK_CFLAGS) $(LOADER_CFLAGS) $(TYPE_CFLAGS) \
 		$(COMMON_INCLUDES) -fPIE -c $< -o $@
 
-$(LIBCOMMON): $(COMMON_OBJS)
+$(LIBCOMMON): $(COMMON_OBJS) $(XZ_OBJS)
 	@mkdir -p $(dir $@)
 	$(AR) rcs $@ $^
 
-$(LIBZYGISK): $(INJECTOR_OBJS) $(LIBCOMMON) $(PLTI_LIB) $(CSOLOADER_LIB)
+$(LIBZYGISK): $(INJECTOR_OBJS) $(LIBCOMMON) $(PLTI_LIB) $(CSOLOADER_LIB) $(DOBBY_LIB)
 	@mkdir -p $(dir $@)
-	$(CC_ARCH) -fPIC -shared -Wl,-soname,libzygisk.so              \
-		$(COMMON_LDFLAGS) $(TYPE_LDFLAGS) -nostartfiles            \
-		$(INJECTOR_OBJS) $(LIBCOMMON) $(PLTI_LIB) $(CSOLOADER_LIB) \
-		-llog -lm -o $@
+	$(CC_ARCH) -fPIC -shared -Wl,-soname,libzygisk.so                                 \
+		$(COMMON_LDFLAGS) $(TYPE_LDFLAGS) -nostartfiles                               \
+		$(INJECTOR_OBJS) $(LIBCOMMON) $(PLTI_LIB) $(CSOLOADER_LIB) $(DOBBY_LIB)       \
+		-llog -lm -lc++_static -lc++abi -o $@
 
 $(LIBPTRACE): $(PTRACER_OBJS) $(LIBCOMMON)
 	@mkdir -p $(dir $@)
