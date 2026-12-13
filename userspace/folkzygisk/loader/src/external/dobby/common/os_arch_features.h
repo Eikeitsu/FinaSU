@@ -4,10 +4,17 @@
 #include <stddef.h>
 #include "pac_kit.h"
 
-#include "PlatformUnifiedInterface/platform.h"
+#if defined(ANDROID)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #if defined(__arm64e__) && __has_feature(ptrauth_calls)
 #include <ptrauth.h>
+#endif
+
+#if !defined(ALIGN_FLOOR)
+#define ALIGN_FLOOR(address, range) ((uintptr_t)address & ~((uintptr_t)range - 1))
 #endif
 
 namespace features {
@@ -35,11 +42,14 @@ template <typename T> inline T arm64e_pac_strip_and_sign(T &addr) {
 
 namespace android {
 inline void make_memory_readable(void *address, size_t size) {
+  (void)size;
 #if defined(ANDROID)
-  auto page = (void *)ALIGN_FLOOR(address, OSMemory::PageSize());
-  if (!OSMemory::SetPermission(page, OSMemory::PageSize(), kReadExecute)) {
-    return;
-  }
+  // Avoid including platform.h here: common.h -> os_arch_features.h ->
+  // platform.h -> common.h leaves OSMemory incomplete.
+  long page_size = sysconf(_SC_PAGESIZE);
+  if (page_size <= 0) return;
+  auto page = (void *)ALIGN_FLOOR(address, (size_t)page_size);
+  mprotect(page, (size_t)page_size, PROT_READ | PROT_EXEC);
 #endif
 }
 } // namespace android
