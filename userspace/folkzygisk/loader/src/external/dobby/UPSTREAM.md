@@ -17,3 +17,5 @@ Local changes:
   symbol resolver) and compare `MemRange` via `start()`.
 - Break `common.h` ↔ `platform.h` include cycle in `os_arch_features.h`
   by using `mprotect`/`sysconf` directly for Android.
+- Build only matching-arch trampoline `.asm` sources, and enable
+  `-x assembler-with-cpp` for x86/x86_64 so asm macros preprocess.
