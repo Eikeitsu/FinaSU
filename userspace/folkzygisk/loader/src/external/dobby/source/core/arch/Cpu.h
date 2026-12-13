@@ -1,3 +1,7 @@
-#pragma once
+#ifndef CORE_ARCH_CPU_H
+#define CORE_ARCH_CPU_H
 
-#include "core/arch/CpuRegister.h"
+#include "CpuRegister.h"
+#include "CpuFeature.h"
+
+#endif
