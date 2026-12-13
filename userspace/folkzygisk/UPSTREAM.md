@@ -26,6 +26,13 @@ code is imported by this integration.
   commit `3e7cc55d321e905df92ecba5fffc457b290468b0`.
   Vendored under loader/src/external/plti with its BSD-3-Clause LICENSE.
   Some source comments additionally attribute AGPL code to CSOLoader.
+- Dobby: https://github.com/jmpews/Dobby
+  commit `5dfc8546954ce3b3198132ab13fddb89ee92cdd7`.
+  Vendored under loader/src/external/dobby with its Apache-2.0 LICENSE.
+  Used for ZN `inlineHook` / `inlineUnhook` (static-linked into libzygisk).
+- xz-embedded: https://github.com/tukaani-project/xz-embedded (0BSD).
+  Vendored under loader/src/external/xz-embedded.
+  Used to decompress ELF `.gnu_debugdata` for ZN `symbolLookup`.
 
 Original authors include The PerformanC Organization and ThePedroo; see
 individual source headers and the upstream repositories for contributions.
@@ -35,10 +42,11 @@ No copyright notices have been replaced with FinaSU attribution.
 
 ReZygisk's LICENSE contains GPLv3 while NOTICE says AGPLv3-or-later.
 Both files are preserved verbatim, not silently rewritten. CSOLoader is AGPLv3.
-Do not advertise the combined engine as GPL-only. FinaSU retains both license
-texts and all original notices; release approval does not rewrite upstream terms
-or claim that the discrepancy was resolved by upstream. Binary releases must
-provide matching modified source, vendored dependencies and build instructions.
+Dobby is Apache-2.0. xz-embedded is 0BSD. Do not advertise the combined engine
+as GPL-only. FinaSU retains license texts and all original notices; release
+approval does not rewrite upstream terms or claim that the discrepancy was
+resolved by upstream. Binary releases must provide matching modified source,
+vendored dependencies and build instructions.
 FinaSU modifications recorded below were made on 2026-10-11.
 
 ## FinaSU modifications
@@ -58,26 +66,15 @@ FinaSU modifications recorded below were made on 2026-10-11.
 - Readiness is published only after init tracing and both event listeners are
   registered. ksud must still provide runtime directory ownership/labeling,
   single-monitor locking, bounded readiness waiting and liveness validation.
-- Added Zygisk Next API v4 target loading (`zn_modules.txt` scanning and
-  companion dispatch in `zygiskd`, target matching in `monitor.c`, injector
-  API and `/system_ext/bin/hyos_spawner` runtime hooks in `zn_api.c` and
-  `zn_hyos.c`).
-- HyperOS runtime specialization is dispatched right after the original
-  `selinux_android_setcontext` returns, with `process_name` taken from
-  `/proc/self/cmdline` (falling back to thread comm or package name) and
-  child hooks unhooked using the saved original pointers. Companion requests
-  from specialized children are brokered over an inherited `AF_UNIX`
-  `SOCK_DGRAM` socketpair registered with `zygiskd` while the spawner is
-  still root, avoiding both a `fork` hook and `/data/adb` DAC denials.
-  `zn_inline_hook` relocates AArch64 PC-relative instructions into the
-  trampoline pool, and `zn_plt_hook` resolves ELF header addresses from
-  `dl_iterate_phdr`.
-- When ZN inject cannot remote-`openat` the library under `/data/adb`
-  (artd/installd), `remote_csoloader` falls back to a remote memfd
-  (`jit-cache`), copies the local `libzygisk.so` into it, and continues the
-  existing mmap-from-fd path. ksud sepolicy allows artd/installd tmpfs
-  read/write/getattr/map for that memfd. ZN module load also registers the
-  companion broker for every matched module, not only `hyos_spawner`.
+- Zygisk Next API v4: `zn_modules.txt` matching in `monitor.c` / `zygiskd`,
+  injector in `zn_api.c`, HyperOS runtime in `zn_hyos.c`. `pltHook` is PLTI;
+  `inlineHook` / `inlineUnhook` are Dobby; symbols via `ElfImg` (IFUNC,
+  `.gnu_debugdata`/xz-embedded, soname via `dl_iterate_phdr`). Companion
+  uses an inherited `SOCK_DGRAM` broker for every matched ZN module. HyOS
+  hooks `selinux_android_setcontext` on the `hyos_spawner` image (PLT) or
+  via Dobby on `libselinux.so`; `registerModule` closes after module load.
+  ZN inject falls back to remote memfd when `/data/adb` openat fails; ksud
+  sepolicy allows artd/installd tmpfs map of that memfd.
 
 The ksud startup guard is now wired to post-fs-data with a two-second readiness
 budget, current-boot attempt journal and a three-failed-boot latch. Safe mode

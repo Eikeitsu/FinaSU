@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
 #include <fcntl.h>
 #include <sys/auxv.h>
@@ -14,6 +15,7 @@
 #include "logging.h"
 
 #include "elf_util.h"
+#include "xz.h"
 
 #define SHT_GNU_HASH 0x6ffffff6
 
@@ -60,6 +62,18 @@ ElfW(Word) *offsetOf_Word(ElfW(Ehdr) *head, ElfW(Off) off) {
   return (ElfW(Word) *)(((uintptr_t)head) + off);
 }
 
+static bool elf_name_matches(const char *dlpi_name, const char *elf) {
+  if (!dlpi_name || !elf || elf[0] == '\0') return false;
+
+  if (strchr(elf, '/') != NULL) {
+    return strcmp(dlpi_name, elf) == 0 || strstr(dlpi_name, elf) != NULL;
+  }
+
+  const char *base = strrchr(dlpi_name, '/');
+  base = base ? base + 1 : dlpi_name;
+  return strcmp(base, elf) == 0;
+}
+
 int dl_cb(struct dl_phdr_info *info, size_t size, void *data) {
   (void) size;
 
@@ -68,19 +82,38 @@ int dl_cb(struct dl_phdr_info *info, size_t size, void *data) {
 
   ElfImg *img = (ElfImg *)data;
 
-  if (strstr(info->dlpi_name, img->elf)) {
-    img->base = (void *)info->dlpi_addr;
+  if (!elf_name_matches(info->dlpi_name, img->elf))
+    return 0;
 
-    return 1;
+  img->base = (void *)info->dlpi_addr;
+
+  if (info->dlpi_name[0] == '/') {
+    char *full = strdup(info->dlpi_name);
+    if (full) {
+      free(img->elf);
+      img->elf = full;
+    }
   }
 
-  return 0;
+  return 1;
 }
 
 bool _find_module_base(ElfImg *img) {
   dl_iterate_phdr(dl_cb, img);
 
   return img->base != NULL;
+}
+
+static int dl_resolve_path_cb(struct dl_phdr_info *info, size_t size, void *data) {
+  (void)size;
+  ElfImg *img = (ElfImg *)data;
+  if (!info || !info->dlpi_name || info->dlpi_name[0] != '/') return 0;
+  if (!elf_name_matches(info->dlpi_name, img->elf)) return 0;
+  char *full = strdup(info->dlpi_name);
+  if (!full) return 0;
+  free(img->elf);
+  img->elf = full;
+  return 1;
 }
 
 size_t calculate_valid_symtabs_amount(ElfImg *img) {
@@ -124,12 +157,138 @@ void ElfImg_destroy(ElfImg *img) {
     img->elf = NULL;
   }
 
+  if (img->debugdata) {
+    free(img->debugdata);
+    img->debugdata = NULL;
+    img->debug_header = NULL;
+    img->debug_symtab_start = NULL;
+    img->debug_strtab = NULL;
+    img->debugdata_size = 0;
+    img->debug_symtab_count = 0;
+    img->debug_strtab_size = 0;
+  }
+
   if (img->header) {
     munmap(img->header, img->size);
     img->header = NULL;
   }
 
   free(img);
+}
+
+uintptr_t elf_phdr_ehdr_addr(const struct dl_phdr_info *info) {
+  if (!info) return 0;
+  uintptr_t ehdr_addr = (uintptr_t)info->dlpi_addr;
+  for (ElfW(Half) i = 0; i < info->dlpi_phnum; i++) {
+    if (info->dlpi_phdr[i].p_type == PT_LOAD && info->dlpi_phdr[i].p_offset == 0) {
+      ehdr_addr += (uintptr_t)info->dlpi_phdr[i].p_vaddr;
+      break;
+    }
+  }
+  return ehdr_addr;
+}
+
+static bool parse_debug_symtab(ElfImg *img) {
+  if (!img->debug_header || img->debugdata_size < sizeof(ElfW(Ehdr))) return false;
+  ElfW(Ehdr) *eh = img->debug_header;
+  if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0) return false;
+  if (eh->e_shoff == 0 || eh->e_shnum == 0 || eh->e_shentsize == 0) return false;
+  if (eh->e_shoff + (ElfW(Off))eh->e_shnum * eh->e_shentsize > img->debugdata_size) return false;
+
+  ElfW(Shdr) *shdrs = (ElfW(Shdr) *)((uintptr_t)eh + eh->e_shoff);
+  if (eh->e_shstrndx >= eh->e_shnum) return false;
+  ElfW(Shdr) *shstr = &shdrs[eh->e_shstrndx];
+  if (shstr->sh_offset + shstr->sh_size > img->debugdata_size) return false;
+  const char *shstrtab = (const char *)((uintptr_t)eh + shstr->sh_offset);
+
+  ElfW(Shdr) *symtab = NULL;
+  for (ElfW(Half) i = 0; i < eh->e_shnum; i++) {
+    if (shdrs[i].sh_type != SHT_SYMTAB) continue;
+    if (shdrs[i].sh_name >= shstr->sh_size) continue;
+    if (strcmp(shstrtab + shdrs[i].sh_name, ".symtab") != 0) continue;
+    symtab = &shdrs[i];
+    break;
+  }
+  if (!symtab || symtab->sh_entsize == 0) return false;
+  if (symtab->sh_link >= eh->e_shnum) return false;
+  ElfW(Shdr) *strtab = &shdrs[symtab->sh_link];
+  if (strtab->sh_type != SHT_STRTAB) return false;
+  if (symtab->sh_offset + symtab->sh_size > img->debugdata_size) return false;
+  if (strtab->sh_offset + strtab->sh_size > img->debugdata_size) return false;
+
+  img->debug_symtab_start = (ElfW(Sym) *)((uintptr_t)eh + symtab->sh_offset);
+  img->debug_symtab_count = symtab->sh_size / symtab->sh_entsize;
+  img->debug_strtab = (const char *)((uintptr_t)eh + strtab->sh_offset);
+  img->debug_strtab_size = strtab->sh_size;
+  return img->debug_symtab_count > 0;
+}
+
+static bool load_gnu_debugdata(ElfImg *img, ElfW(Off) offset, ElfW(Xword) size) {
+  if (!img || !img->header || size == 0) return false;
+  if ((size_t)offset + (size_t)size > img->size) return false;
+
+  const uint8_t *in = (const uint8_t *)((uintptr_t)img->header + offset);
+  xz_crc32_init();
+  struct xz_dec *dec = xz_dec_init(XZ_DYNALLOC, 1u << 26);
+  if (!dec) return false;
+
+  size_t out_cap = (size_t)size * 8;
+  if (out_cap < 64 * 1024) out_cap = 64 * 1024;
+  uint8_t *out = malloc(out_cap);
+  if (!out) {
+    xz_dec_end(dec);
+    return false;
+  }
+
+  struct xz_buf buf = {
+    .in = in,
+    .in_pos = 0,
+    .in_size = (size_t)size,
+    .out = out,
+    .out_pos = 0,
+    .out_size = out_cap,
+  };
+
+  enum xz_ret ret;
+  for (;;) {
+    ret = xz_dec_run(dec, &buf);
+    if (ret == XZ_STREAM_END) break;
+    if (ret != XZ_OK) {
+      LOGE("gnu_debugdata xz decompress failed (%d) for %s", (int)ret, img->elf);
+      free(out);
+      xz_dec_end(dec);
+      return false;
+    }
+    if (buf.out_pos == buf.out_size) {
+      size_t new_cap = out_cap * 2;
+      uint8_t *grown = realloc(out, new_cap);
+      if (!grown) {
+        free(out);
+        xz_dec_end(dec);
+        return false;
+      }
+      out = grown;
+      buf.out = out;
+      out_cap = new_cap;
+      buf.out_size = out_cap;
+    }
+  }
+  xz_dec_end(dec);
+
+  img->debugdata = out;
+  img->debugdata_size = buf.out_pos;
+  img->debug_header = (ElfW(Ehdr) *)out;
+  if (!parse_debug_symtab(img)) {
+    LOGW("gnu_debugdata decompressed but .symtab missing in %s", img->elf);
+    free(img->debugdata);
+    img->debugdata = NULL;
+    img->debug_header = NULL;
+    img->debugdata_size = 0;
+    return false;
+  }
+  LOGD("Loaded .gnu_debugdata for %s (%zu -> %zu bytes, %zu syms)",
+       img->elf, (size_t)size, img->debugdata_size, img->debug_symtab_count);
+  return true;
 }
 
 ElfImg *ElfImg_create(const char *elf, void *base) {
@@ -158,6 +317,9 @@ ElfImg *ElfImg_create(const char *elf, void *base) {
     img->base = base;
 
     LOGD("Using provided base address 0x%p for %s", base, elf);
+    if (strchr(elf, '/') == NULL) {
+      dl_iterate_phdr(dl_resolve_path_cb, img);
+    }
   } else {
     if (!_find_module_base(img)) {
       LOGE("Failed to find module base for %s using dl_iterate_phdr", elf);
@@ -168,9 +330,13 @@ ElfImg *ElfImg_create(const char *elf, void *base) {
     }
   }
 
-  int fd = open(elf, O_RDONLY | O_CLOEXEC);
+  int fd = open(img->elf, O_RDONLY | O_CLOEXEC);
+  if (fd < 0 && strchr(elf, '/') == NULL) {
+    dl_iterate_phdr(dl_resolve_path_cb, img);
+    fd = open(img->elf, O_RDONLY | O_CLOEXEC);
+  }
   if (fd < 0) {
-    LOGE("failed to open %s", elf);
+    LOGE("failed to open %s", img->elf);
 
     ElfImg_destroy(img);
 
@@ -231,6 +397,8 @@ ElfImg *ElfImg_create(const char *elf, void *base) {
 
   ElfW(Shdr) *dynsym_shdr = NULL;
   ElfW(Shdr) *symtab_shdr = NULL;
+  ElfW(Off) gnu_debug_off = 0;
+  ElfW(Xword) gnu_debug_size = 0;
 
   char *section_str = NULL;
   if (img->section_header && img->header->e_shstrndx != SHN_UNDEF) {
@@ -277,7 +445,13 @@ ElfImg *ElfImg_create(const char *elf, void *base) {
           break;
         }
         case SHT_STRTAB: break;
-        case SHT_PROGBITS: break;
+        case SHT_PROGBITS: {
+          if (strcmp(sname, ".gnu_debugdata") == 0) {
+            gnu_debug_off = section_h->sh_offset;
+            gnu_debug_size = section_h->sh_size;
+          }
+          break;
+        }
         case SHT_HASH: {
           ElfW(Word) *d_un = offsetOf_Word(img->header, section_h->sh_offset);
 
@@ -419,6 +593,10 @@ ElfImg *ElfImg_create(const char *elf, void *base) {
 
   if (!img->gnu_bucket_ && !img->bucket_)
     LOGW("No hash table (.gnu.hash or .hash) found in %s. Dynamic symbol lookup might be slow or fail.", elf);
+
+  if (gnu_debug_off != 0 && gnu_debug_size != 0) {
+    load_gnu_debugdata(img, gnu_debug_off, gnu_debug_size);
+  }
 
   return img;
 }
@@ -572,57 +750,64 @@ ElfW(Addr) ElfLookup(ElfImg *restrict img, const char *restrict name, uint32_t h
   return 0;
 }
 
-ElfW(Addr) LinearLookup(ElfImg *img, const char *restrict name, unsigned char *sym_type) {
-  if (!_load_symtabs(img)) return 0;
-
-  if (img->symtabs_count_ == 0) {
-    LOGW("No valid symbols (FUNC/OBJECT with size > 0) found in .symtab for %s", img->elf);
-
-    return 0;
-  }
-
-  for (size_t i = 0; i < img->symtabs_count_; i++) {
-    ElfW(Sym) *sym = img->symtabs_[i];
-
-    const char *sym_name = offsetOf_char(img->header, img->symstr_offset_for_symtab) + sym->st_name;
-    if (sym->st_shndx == SHN_UNDEF || strcmp(name, sym_name) != 0)
-      continue;
-
+static ElfW(Addr) linear_lookup_debug(ElfImg *img, const char *name, bool prefix,
+                                      unsigned char *sym_type) {
+  if (!img->debug_symtab_start || !img->debug_strtab || img->debug_symtab_count == 0) return 0;
+  size_t name_len = prefix ? strlen(name) : 0;
+  for (size_t i = 0; i < img->debug_symtab_count; i++) {
+    ElfW(Sym) *sym = &img->debug_symtab_start[i];
+    if (sym->st_shndx == SHN_UNDEF || sym->st_value == 0) continue;
+    if (sym->st_name >= img->debug_strtab_size) continue;
+    const char *sym_name = img->debug_strtab + sym->st_name;
+    bool match = prefix ? (strncmp(sym_name, name, name_len) == 0)
+                        : (strcmp(sym_name, name) == 0);
+    if (!match) continue;
     unsigned int type = ELF_ST_TYPE(sym->st_info);
     if (sym_type) *sym_type = type;
-
     return sym->st_value;
   }
-
   return 0;
 }
 
-ElfW(Addr) LinearLookupByPrefix(ElfImg *img, const char *prefix, unsigned char *sym_type) {
-  if (!_load_symtabs(img)) return 0;
+ElfW(Addr) LinearLookup(ElfImg *img, const char *restrict name, unsigned char *sym_type) {
+  if (_load_symtabs(img) && img->symtabs_count_ > 0) {
+    for (size_t i = 0; i < img->symtabs_count_; i++) {
+      ElfW(Sym) *sym = img->symtabs_[i];
 
-  if (img->symtabs_count_ == 0) {
-    LOGW("No valid symbols (FUNC/OBJECT with size > 0) found in .symtab for %s", img->elf);
+      const char *sym_name = offsetOf_char(img->header, img->symstr_offset_for_symtab) + sym->st_name;
+      if (sym->st_shndx == SHN_UNDEF || strcmp(name, sym_name) != 0)
+        continue;
 
-    return 0;
+      unsigned int type = ELF_ST_TYPE(sym->st_info);
+      if (sym_type) *sym_type = type;
+
+      return sym->st_value;
+    }
   }
 
+  return linear_lookup_debug(img, name, false, sym_type);
+}
+
+ElfW(Addr) LinearLookupByPrefix(ElfImg *img, const char *prefix, unsigned char *sym_type) {
   size_t prefix_len = strlen(prefix);
   if (prefix_len == 0) return 0;
 
-  for (size_t i = 0; i < img->symtabs_count_; i++) {
-    ElfW(Sym) *sym = img->symtabs_[i];
+  if (_load_symtabs(img) && img->symtabs_count_ > 0) {
+    for (size_t i = 0; i < img->symtabs_count_; i++) {
+      ElfW(Sym) *sym = img->symtabs_[i];
 
-    const char *name = offsetOf_char(img->header, img->symstr_offset_for_symtab) + sym->st_name;
-    if (sym->st_shndx == SHN_UNDEF || strncmp(name, prefix, prefix_len) != 0)
-      continue;
+      const char *name = offsetOf_char(img->header, img->symstr_offset_for_symtab) + sym->st_name;
+      if (sym->st_shndx == SHN_UNDEF || strncmp(name, prefix, prefix_len) != 0)
+        continue;
 
-    unsigned int type = ELF_ST_TYPE(sym->st_info);
-    if (sym_type) *sym_type = type;
+      unsigned int type = ELF_ST_TYPE(sym->st_info);
+      if (sym_type) *sym_type = type;
 
-    return sym->st_value;
+      return sym->st_value;
+    }
   }
 
-  return 0;
+  return linear_lookup_debug(img, prefix, true, sym_type);
 }
 
 ElfW(Addr) getSymbOffset(ElfImg *img, const char *name, unsigned char *sym_type) {
@@ -777,4 +962,139 @@ void *getSymbValueByPrefix(ElfImg *img, const char *prefix) {
   ElfW(Addr) address = getSymbAddressByPrefix(img, prefix);
 
   return address == 0 ? NULL : *((void **)address);
+}
+
+static ElfW(Sym) *find_sym_record(ElfImg *img, const char *name, bool prefix) {
+  if (!img || !name) return NULL;
+  size_t name_len = strlen(name);
+
+  if (img->dynsym && img->dynsym_start && img->strtab_start && img->strtab) {
+    size_t count = img->dynsym->sh_size / sizeof(ElfW(Sym));
+    const char *strings = (const char *)img->strtab_start;
+    for (size_t i = 0; i < count; i++) {
+      ElfW(Sym) *sym = &img->dynsym_start[i];
+      if (sym->st_shndx == SHN_UNDEF || sym->st_value == 0) continue;
+      if (sym->st_name >= img->strtab->sh_size) continue;
+      const char *sym_name = strings + sym->st_name;
+      bool match = prefix ? (strncmp(sym_name, name, name_len) == 0)
+                          : (strcmp(sym_name, name) == 0);
+      if (match) return sym;
+    }
+  }
+
+  if (_load_symtabs(img) && img->symtabs_count_ > 0) {
+    for (size_t i = 0; i < img->symtabs_count_; i++) {
+      ElfW(Sym) *sym = img->symtabs_[i];
+      if (!sym || sym->st_shndx == SHN_UNDEF || sym->st_value == 0) continue;
+      const char *sym_name = offsetOf_char(img->header, img->symstr_offset_for_symtab) + sym->st_name;
+      bool match = prefix ? (strncmp(sym_name, name, name_len) == 0)
+                          : (strcmp(sym_name, name) == 0);
+      if (match) return sym;
+    }
+  }
+
+  if (img->debug_symtab_start && img->debug_strtab) {
+    for (size_t i = 0; i < img->debug_symtab_count; i++) {
+      ElfW(Sym) *sym = &img->debug_symtab_start[i];
+      if (sym->st_shndx == SHN_UNDEF || sym->st_value == 0) continue;
+      if (sym->st_name >= img->debug_strtab_size) continue;
+      const char *sym_name = img->debug_strtab + sym->st_name;
+      bool match = prefix ? (strncmp(sym_name, name, name_len) == 0)
+                          : (strcmp(sym_name, name) == 0);
+      if (match) return sym;
+    }
+  }
+
+  return NULL;
+}
+
+static void *runtime_from_st_value(const ElfImg *img, ElfW(Addr) st_value) {
+  return (void *)((uintptr_t)img->base + (uintptr_t)st_value - (uintptr_t)img->bias);
+}
+
+bool getSymbInfo(ElfImg *img, const char *name, bool prefix, void **addr, size_t *size) {
+  if (addr) *addr = NULL;
+  if (size) *size = 0;
+  if (!img || !img->base || !name) return false;
+
+  ElfW(Sym) *sym = find_sym_record(img, name, prefix);
+  if (!sym) return false;
+
+  ElfW(Addr) runtime;
+  if (ELF_ST_TYPE(sym->st_info) == STT_GNU_IFUNC) {
+    runtime = handle_indirect_symbol(img, sym->st_value);
+  } else {
+    runtime = (ElfW(Addr))runtime_from_st_value(img, sym->st_value);
+  }
+  if (runtime == 0) return false;
+
+  if (addr) *addr = (void *)runtime;
+  if (size) *size = (size_t)sym->st_size;
+  return true;
+}
+
+void forEachSymb(ElfImg *img,
+                 bool (*callback)(const char *name, void *addr, size_t size, void *data),
+                 void *data) {
+  if (!img || !img->base || !callback) return;
+
+  enum { SEEN_CAP = 1024 };
+  void *seen[SEEN_CAP];
+  size_t seen_count = 0;
+
+  #define PUSH_SEEN(a) do { if (seen_count < SEEN_CAP) seen[seen_count++] = (a); } while (0)
+  #define ALREADY_SEEN(a, out) do { \
+    (out) = false; \
+    for (size_t _s = 0; _s < seen_count; _s++) { if (seen[_s] == (a)) { (out) = true; break; } } \
+  } while (0)
+
+  if (img->dynsym && img->dynsym_start && img->strtab_start && img->strtab) {
+    size_t count = img->dynsym->sh_size / sizeof(ElfW(Sym));
+    size_t limit = (size_t)img->strtab->sh_size;
+    const char *strtab = (const char *)img->strtab_start;
+    for (size_t i = 0; i < count; i++) {
+      ElfW(Sym) *sym = &img->dynsym_start[i];
+      if (sym->st_shndx == SHN_UNDEF || sym->st_value == 0) continue;
+      if ((size_t)sym->st_name >= limit) continue;
+      const char *sym_name = strtab + sym->st_name;
+      void *addr = runtime_from_st_value(img, sym->st_value);
+      PUSH_SEEN(addr);
+      if (!callback(sym_name, addr, (size_t)sym->st_size, data)) return;
+    }
+  }
+
+  if (img->symtab_start && img->symtab_count > 0 && img->symstr_offset_for_symtab != 0 &&
+      img->symstr_offset_for_symtab < img->size) {
+    size_t limit = img->size - (size_t)img->symstr_offset_for_symtab;
+    const char *strtab = offsetOf_char(img->header, img->symstr_offset_for_symtab);
+    for (size_t i = 0; i < img->symtab_count; i++) {
+      ElfW(Sym) *sym = &img->symtab_start[i];
+      if (sym->st_shndx == SHN_UNDEF || sym->st_value == 0) continue;
+      if ((size_t)sym->st_name >= limit) continue;
+      const char *sym_name = strtab + sym->st_name;
+      void *addr = runtime_from_st_value(img, sym->st_value);
+      bool dup = false;
+      ALREADY_SEEN(addr, dup);
+      if (dup) continue;
+      PUSH_SEEN(addr);
+      if (!callback(sym_name, addr, (size_t)sym->st_size, data)) return;
+    }
+  }
+
+  if (img->debug_symtab_start && img->debug_strtab) {
+    for (size_t i = 0; i < img->debug_symtab_count; i++) {
+      ElfW(Sym) *sym = &img->debug_symtab_start[i];
+      if (sym->st_shndx == SHN_UNDEF || sym->st_value == 0) continue;
+      if (sym->st_name >= img->debug_strtab_size) continue;
+      const char *sym_name = img->debug_strtab + sym->st_name;
+      void *addr = runtime_from_st_value(img, sym->st_value);
+      bool dup = false;
+      ALREADY_SEEN(addr, dup);
+      if (dup) continue;
+      if (!callback(sym_name, addr, (size_t)sym->st_size, data)) return;
+    }
+  }
+
+  #undef PUSH_SEEN
+  #undef ALREADY_SEEN
 }
