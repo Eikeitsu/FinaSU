@@ -91,7 +91,7 @@ static void persist_zn_inject_results(struct Context *context) {
 
   FILE *fp = fopen(tmp_path, "w");
   if (!fp) {
-    PLOGE("fopen zn_inject tmp");
+    LOGE("fopen zn_inject tmp: %s", strerror(errno));
     return;
   }
 
@@ -114,12 +114,12 @@ static void persist_zn_inject_results(struct Context *context) {
   fputc('\n', fp);
   fflush(fp);
   if (fsync(fileno(fp)) != 0) {
-    PLOGE("fsync zn_inject tmp");
+    LOGE("fsync zn_inject tmp: %s", strerror(errno));
   }
   fclose(fp);
 
   if (rename(tmp_path, FOLKZYGISK_ZN_INJECT_FILE) != 0) {
-    PLOGE("rename zn_inject");
+    LOGE("rename zn_inject: %s", strerror(errno));
     unlink(tmp_path);
   }
 }
