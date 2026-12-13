@@ -23,16 +23,17 @@
 #include "zn_hyos.h"
 #include "zygisk_next_api.h"
 
-#define MAX_LOADED_ZN_MODULES 64
-
 struct loaded_zn_module {
   void *dl_handle;
   size_t daemon_index;
   int broker_fd;
+  char *mod_name;
+  bool has_companion;
 };
 
-static struct loaded_zn_module g_loaded_modules[MAX_LOADED_ZN_MODULES];
+static struct loaded_zn_module *g_loaded_modules = NULL;
 static size_t g_loaded_count = 0;
+static size_t g_loaded_cap = 0;
 static pthread_mutex_t g_loaded_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static pthread_mutex_t g_plt_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -61,16 +62,17 @@ static int phdr_find_by_base(struct dl_phdr_info *info, size_t size, void *data)
   return 0;
 }
 
-#define MAX_PLT_RECS 64
-
 struct plt_rec {
+  uintptr_t base;
   char *lib_name;
   char *symbol;
-  void *backup;
+  void *handler;
+  void *original;
 };
 
-static struct plt_rec g_plt_recs[MAX_PLT_RECS];
+static struct plt_rec *g_plt_recs = NULL;
 static size_t g_plt_rec_count = 0;
+static size_t g_plt_rec_cap = 0;
 
 static void plt_rec_forget(size_t idx) {
   if (idx >= g_plt_rec_count) return;
@@ -81,8 +83,16 @@ static void plt_rec_forget(size_t idx) {
   g_plt_rec_count--;
 }
 
-static bool plt_rec_remember(const char *lib_name, const char *symbol, void *backup) {
-  if (g_plt_rec_count >= MAX_PLT_RECS || !lib_name || !symbol || !backup) return false;
+static bool plt_rec_remember(uintptr_t base, const char *lib_name, const char *symbol,
+                             void *handler, void *original) {
+  if (!lib_name || !symbol || !handler || !original) return false;
+  if (g_plt_rec_count == g_plt_rec_cap) {
+    size_t ncap = g_plt_rec_cap ? g_plt_rec_cap * 2 : 16;
+    struct plt_rec *grown = realloc(g_plt_recs, ncap * sizeof(*grown));
+    if (!grown) return false;
+    g_plt_recs = grown;
+    g_plt_rec_cap = ncap;
+  }
   char *lib_dup = strdup(lib_name);
   char *sym_dup = strdup(symbol);
   if (!lib_dup || !sym_dup) {
@@ -90,9 +100,11 @@ static bool plt_rec_remember(const char *lib_name, const char *symbol, void *bac
     free(sym_dup);
     return false;
   }
+  g_plt_recs[g_plt_rec_count].base = base;
   g_plt_recs[g_plt_rec_count].lib_name = lib_dup;
   g_plt_recs[g_plt_rec_count].symbol = sym_dup;
-  g_plt_recs[g_plt_rec_count].backup = backup;
+  g_plt_recs[g_plt_rec_count].handler = handler;
+  g_plt_recs[g_plt_rec_count].original = original;
   g_plt_rec_count++;
   return true;
 }
@@ -128,17 +140,31 @@ static int zn_plt_hook(void *base_addr, const char *symbol, void *hook_handler, 
     lib_name = fallback_name;
   }
 
+  uintptr_t base = (uintptr_t)base_addr;
+
   for (size_t i = 0; i < g_plt_rec_count; i++) {
-    if (g_plt_recs[i].backup != hook_handler) continue;
+    if (g_plt_recs[i].base != base) continue;
     if (strcmp(g_plt_recs[i].symbol, symbol) != 0) continue;
-    void *orig = g_plt_recs[i].backup;
-    bool ok = plti_remove_hook(&g_zn_plti, g_plt_recs[i].lib_name, symbol, &orig);
-    if (ok) {
-      if (original) *original = orig;
-      plt_rec_forget(i);
+
+    if (g_plt_recs[i].handler == hook_handler) {
+      if (original) *original = g_plt_recs[i].original;
+      pthread_mutex_unlock(&g_plt_lock);
+      return ZN_SUCCESS;
     }
+
+    if (hook_handler == g_plt_recs[i].original) {
+      void *saved = g_plt_recs[i].original;
+      bool ok = plti_remove_hook(&g_zn_plti, g_plt_recs[i].lib_name, symbol, &saved);
+      if (ok) {
+        if (original) *original = saved;
+        plt_rec_forget(i);
+      }
+      pthread_mutex_unlock(&g_plt_lock);
+      return ok ? ZN_SUCCESS : ZN_FAILED;
+    }
+
     pthread_mutex_unlock(&g_plt_lock);
-    return ok ? ZN_SUCCESS : ZN_FAILED;
+    return ZN_FAILED;
   }
 
   if (!plti_add_manual_lib(&g_zn_plti, lib_name, find.ehdr_addr)) {
@@ -146,22 +172,48 @@ static int zn_plt_hook(void *base_addr, const char *symbol, void *hook_handler, 
     return ZN_FAILED;
   }
 
-  void *backup = NULL;
-  bool ok = plti_add_hook(&g_zn_plti, lib_name, symbol, hook_handler, &backup);
-  if (ok) {
-    if (original) *original = backup;
-    if (backup) plt_rec_remember(lib_name, symbol, backup);
+  if (plti_count_plt_slots(&g_zn_plti, lib_name, symbol) != 1) {
+    pthread_mutex_unlock(&g_plt_lock);
+    return ZN_FAILED;
   }
 
+  void *backup = NULL;
+  bool ok = plti_add_hook(&g_zn_plti, lib_name, symbol, hook_handler, &backup);
+  if (!ok || !backup) {
+    pthread_mutex_unlock(&g_plt_lock);
+    return ZN_FAILED;
+  }
+
+  if (!plt_rec_remember(base, lib_name, symbol, hook_handler, backup)) {
+    plti_remove_hook(&g_zn_plti, lib_name, symbol, &backup);
+    pthread_mutex_unlock(&g_plt_lock);
+    return ZN_FAILED;
+  }
+
+  if (original) *original = backup;
   pthread_mutex_unlock(&g_plt_lock);
-  return ok ? ZN_SUCCESS : ZN_FAILED;
+  return ZN_SUCCESS;
 }
 
-#define MAX_INLINE_HOOKS 64
-
-static pthread_mutex_t g_inline_lock = PTHREAD_MUTEX_INITIALIZER;
-static void *g_inline_targets[MAX_INLINE_HOOKS];
+static void **g_inline_targets = NULL;
 static size_t g_inline_count = 0;
+static size_t g_inline_cap = 0;
+static pthread_mutex_t g_inline_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static bool process_is_single_threaded(void) {
+  FILE *fp = fopen("/proc/self/status", "r");
+  if (!fp) return false;
+  char line[256];
+  bool single = false;
+  while (fgets(line, sizeof(line), fp)) {
+    if (strncmp(line, "Threads:", 8) != 0) continue;
+    int threads = 0;
+    if (sscanf(line + 8, "%d", &threads) == 1) single = (threads == 1);
+    break;
+  }
+  fclose(fp);
+  return single;
+}
 
 static bool inline_target_tracked(void *target) {
   for (size_t i = 0; i < g_inline_count; i++) {
@@ -171,7 +223,13 @@ static bool inline_target_tracked(void *target) {
 }
 
 static bool inline_track_target(void *target) {
-  if (g_inline_count >= MAX_INLINE_HOOKS) return false;
+  if (g_inline_count == g_inline_cap) {
+    size_t ncap = g_inline_cap ? g_inline_cap * 2 : 16;
+    void **grown = realloc(g_inline_targets, ncap * sizeof(*grown));
+    if (!grown) return false;
+    g_inline_targets = grown;
+    g_inline_cap = ncap;
+  }
   g_inline_targets[g_inline_count++] = target;
   return true;
 }
@@ -187,6 +245,7 @@ static void inline_untrack_target(void *target) {
 
 static int zn_inline_hook(void *target, void *addr, void **original) {
   if (!target || !addr) return ZN_FAILED;
+  if (!process_is_single_threaded()) return ZN_FAILED;
 
   pthread_mutex_lock(&g_inline_lock);
   if (inline_target_tracked(target)) {
@@ -211,6 +270,7 @@ static int zn_inline_hook(void *target, void *addr, void **original) {
 
 static int zn_inline_unhook(void *target) {
   if (!target) return ZN_FAILED;
+  if (!process_is_single_threaded()) return ZN_FAILED;
 
   pthread_mutex_lock(&g_inline_lock);
   if (!inline_target_tracked(target)) {
@@ -285,6 +345,7 @@ static int zn_connect_companion(void *handle) {
 
   size_t daemon_index = 0;
   int broker_fd = -1;
+  bool has_companion = false;
   bool found = false;
 
   pthread_mutex_lock(&g_loaded_lock);
@@ -292,13 +353,14 @@ static int zn_connect_companion(void *handle) {
     if (g_loaded_modules[i].dl_handle == handle) {
       daemon_index = g_loaded_modules[i].daemon_index;
       broker_fd = g_loaded_modules[i].broker_fd;
+      has_companion = g_loaded_modules[i].has_companion;
       found = true;
       break;
     }
   }
   pthread_mutex_unlock(&g_loaded_lock);
 
-  if (!found) return -1;
+  if (!found || !has_companion) return -1;
 
   if (broker_fd >= 0) {
     int fd = rezygiskd_connect_zn_via_broker(broker_fd);
@@ -333,6 +395,45 @@ static const struct ZygiskNextAPI *api_for_version(int version) {
   return &api_v3;
 }
 
+static bool module_id_already_loaded(const char *mod_name) {
+  if (!mod_name || mod_name[0] == '\0') return false;
+  for (size_t i = 0; i < g_loaded_count; i++) {
+    if (g_loaded_modules[i].mod_name &&
+        strcmp(g_loaded_modules[i].mod_name, mod_name) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool register_loaded_module(void *handle, size_t index, int broker_fd,
+                                   const char *mod_name, bool has_companion) {
+  if (g_loaded_count == g_loaded_cap) {
+    size_t ncap = g_loaded_cap ? g_loaded_cap * 2 : 8;
+    struct loaded_zn_module *grown = realloc(g_loaded_modules, ncap * sizeof(*grown));
+    if (!grown) return false;
+    g_loaded_modules = grown;
+    g_loaded_cap = ncap;
+  }
+
+  char *name_dup = mod_name ? strdup(mod_name) : NULL;
+  if (mod_name && !name_dup) return false;
+
+  g_loaded_modules[g_loaded_count].dl_handle = handle;
+  g_loaded_modules[g_loaded_count].daemon_index = index;
+  g_loaded_modules[g_loaded_count].broker_fd = broker_fd;
+  g_loaded_modules[g_loaded_count].mod_name = name_dup;
+  g_loaded_modules[g_loaded_count].has_companion = has_companion;
+  g_loaded_count++;
+  return true;
+}
+
+static void report_result(size_t index, enum zn_inject_state state) {
+  if (!rezygiskd_report_zn_inject(index, state)) {
+    LOGW("zn: failed to report inject result for index %zu", index);
+  }
+}
+
 void zn_entry(void) {
   char program[PATH_MAX];
   ssize_t n = readlink("/proc/self/exe", program, sizeof(program) - 1);
@@ -348,13 +449,15 @@ void zn_entry(void) {
     prog = resolved_program;
   }
 
-  if (strcmp(prog, "/system_ext/bin/hyos_spawner") == 0) {
-    zn_hyos_init();
+  bool hyos = (strcmp(prog, "/system_ext/bin/hyos_spawner") == 0);
+  if (hyos) {
+    zn_hyos_prepare();
   }
 
   struct zn_modules_list list = { 0 };
   if (!rezygiskd_read_zn_modules(prog, &list)) {
     LOGE("zn: failed to query modules for %s", prog);
+    if (hyos) zn_hyos_finish();
     return;
   }
 
@@ -362,64 +465,67 @@ void zn_entry(void) {
 
   for (size_t i = 0; i < list.count; i++) {
     const char *lib_path = list.entries[i].lib_path;
+    const char *mod_name = list.entries[i].mod_name;
+    size_t daemon_index = list.entries[i].index;
+    bool has_companion = list.entries[i].has_companion;
 
     pthread_mutex_lock(&g_loaded_lock);
-    bool full = g_loaded_count >= MAX_LOADED_ZN_MODULES;
+    bool already = module_id_already_loaded(mod_name);
     pthread_mutex_unlock(&g_loaded_lock);
-    if (full) {
-      LOGE("zn: module table full, skipping %s", lib_path);
+    if (already) {
+      LOGW("zn: module id %s already loaded, skipping %s",
+           mod_name ? mod_name : "?", lib_path);
+      report_result(daemon_index, ZN_INJECT_FAILED);
       continue;
     }
 
     void *handle = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
     if (!handle) {
       LOGE("zn: dlopen %s failed: %s", lib_path, dlerror());
+      report_result(daemon_index, ZN_INJECT_FAILED);
       continue;
     }
 
     struct ZygiskNextModule *mod = (struct ZygiskNextModule *)dlsym(handle, "zn_module");
-    if (!mod) {
-      LOGE("zn: missing zn_module in %s", lib_path);
+    if (!mod || mod->target_api_version < 3 ||
+        mod->target_api_version > ZYGISK_NEXT_API_VERSION) {
+      LOGE("zn: invalid zn_module in %s (api=%d)", lib_path,
+           mod ? mod->target_api_version : -1);
       dlclose(handle);
-      continue;
-    }
-
-    if (mod->target_api_version < 1 || mod->target_api_version > ZYGISK_NEXT_API_VERSION) {
-      LOGE("zn: unsupported api version %d in %s", mod->target_api_version, lib_path);
-      dlclose(handle);
+      report_result(daemon_index, ZN_INJECT_FAILED);
       continue;
     }
 
     int broker_fd = -1;
-    int sv[2] = { -1, -1 };
-    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv) == 0) {
-      if (rezygiskd_register_zn_broker(list.entries[i].index, sv[1])) {
-        broker_fd = sv[0];
-        close(sv[1]);
+    if (has_companion) {
+      int sv[2] = { -1, -1 };
+      if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, sv) == 0) {
+        if (rezygiskd_register_zn_broker(daemon_index, sv[1])) {
+          broker_fd = sv[0];
+          close(sv[1]);
+        } else {
+          close(sv[0]);
+          close(sv[1]);
+          LOGW("zn: broker register failed for %s", lib_path);
+        }
       } else {
-        close(sv[0]);
-        close(sv[1]);
-        LOGW("zn: broker register failed for %s", lib_path);
+        PLOGE("zn: socketpair for broker");
       }
-    } else {
-      PLOGE("zn: socketpair for broker");
     }
 
     bool registered = false;
     pthread_mutex_lock(&g_loaded_lock);
-    if (g_loaded_count < MAX_LOADED_ZN_MODULES) {
-      g_loaded_modules[g_loaded_count].dl_handle = handle;
-      g_loaded_modules[g_loaded_count].daemon_index = list.entries[i].index;
-      g_loaded_modules[g_loaded_count].broker_fd = broker_fd;
-      g_loaded_count++;
-      registered = true;
+    if (!module_id_already_loaded(mod_name)) {
+      registered = register_loaded_module(handle, daemon_index, broker_fd, mod_name,
+                                          has_companion);
     }
     pthread_mutex_unlock(&g_loaded_lock);
 
     if (!registered) {
-      LOGE("zn: module table full after dlopen, skipping %s", lib_path);
+      LOGE("zn: failed to register loaded module %s", lib_path);
       if (broker_fd >= 0) close(broker_fd);
       dlclose(handle);
+      report_result(daemon_index, ZN_INJECT_FAILED);
       continue;
     }
 
@@ -427,11 +533,13 @@ void zn_entry(void) {
       LOGI("zn: calling onModuleLoaded for %s", lib_path);
       mod->onModuleLoaded(handle, api_for_version(mod->target_api_version));
     }
+
+    report_result(daemon_index, ZN_INJECT_OK);
   }
 
   free_zn_modules(&list);
 
-  if (zn_hyos_is_active()) {
-    zn_hyos_install_hooks();
+  if (hyos) {
+    zn_hyos_finish();
   }
 }

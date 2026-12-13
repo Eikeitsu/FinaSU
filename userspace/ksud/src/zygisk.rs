@@ -20,6 +20,7 @@ const ENGINE: &str = "/data/adb/ksu/bin/folkzygisk";
 const MODULES: &str = "/data/adb/modules";
 const UPDATES: &str = "/data/adb/modules_update";
 const RUNTIME: &str = "/data/adb/ksu/.zygisk/state.json";
+const ZN_INJECT: &str = "/data/adb/ksu/.zygisk/zn_inject.json";
 const BOOT_GUARD: &str = "/data/adb/ksu/zygisk-boot.json";
 const FAILURE_LIMIT: u32 = 3;
 
@@ -751,6 +752,17 @@ pub struct ZnTarget {
     module_id: String,
     module_name: String,
     pids: Vec<i32>,
+    /// unknown | injected | failed
+    state: String,
+}
+
+#[derive(Deserialize)]
+struct ZnInjectRecord {
+    module_id: String,
+    target: String,
+    state: String,
+    #[serde(default)]
+    pid: i32,
 }
 
 fn module_name(root: &Path, id: &str) -> String {
@@ -847,10 +859,20 @@ fn zn_targets(modules: &Path, proc_root: &Path) -> Result<Vec<ZnTarget>> {
                 lib.replace("${moduleId}", &id)
                     .replace("$moduleId/", &format!("{id}/"))
             };
-            let Ok(path) = root.join(lib).canonicalize() else {
+            let lib_path = std::path::PathBuf::from(&lib);
+            let absolute_lib = lib_path.is_absolute();
+            let path = if absolute_lib {
+                lib_path.canonicalize()
+            } else {
+                root.join(&lib).canonicalize()
+            };
+            let Ok(path) = path else {
                 continue;
             };
-            if target.is_empty() || !path.starts_with(&root) || !path.is_file() {
+            if target.is_empty() || !path.is_file() {
+                continue;
+            }
+            if !absolute_lib && !path.starts_with(&root) {
                 continue;
             }
             let mut ident = [0; 16];
@@ -872,6 +894,7 @@ fn zn_targets(modules: &Path, proc_root: &Path) -> Result<Vec<ZnTarget>> {
                 module_id: id.clone(),
                 module_name: name.clone(),
                 pids: Vec::new(),
+                state: "unknown".to_owned(),
             });
         }
     }
@@ -899,6 +922,29 @@ fn zn_targets(modules: &Path, proc_root: &Path) -> Result<Vec<ZnTarget>> {
     }
     for target in &mut targets {
         target.pids.sort_unstable();
+    }
+    if let Ok(raw) = fs::read_to_string(ZN_INJECT) {
+        if let Ok(records) = serde_json::from_str::<Vec<ZnInjectRecord>>(&raw) {
+            for record in records {
+                let state = match record.state.as_str() {
+                    "injected" | "failed" => record.state,
+                    _ => continue,
+                };
+                for target in &mut targets {
+                    if target.module_id == record.module_id && target.target == record.target {
+                        if state == "injected" || target.state != "injected" {
+                            target.state = state.clone();
+                        }
+                        if record.pid > 0 && !target.pids.contains(&record.pid) {
+                            target.pids.push(record.pid);
+                        }
+                    }
+                }
+            }
+            for target in &mut targets {
+                target.pids.sort_unstable();
+            }
+        }
     }
     targets.sort_by(|a, b| a.target.cmp(&b.target).then(a.module_id.cmp(&b.module_id)));
     Ok(targets)
@@ -1806,7 +1852,9 @@ mod tests {
         assert_eq!(rows[0].module_name, "Sample");
         assert_eq!(rows[0].target, "/bin/two");
         assert_eq!(rows[0].pids, [9]);
+        assert_eq!(rows[0].state, "unknown");
         assert_eq!(rows[1].pids, [3, 21]);
+        assert_eq!(rows[1].state, "unknown");
         for marker in ["disable", "remove"] {
             fs::write(root.join(marker), "")?;
             assert!(zn_targets(&modules, &proc)?.is_empty());

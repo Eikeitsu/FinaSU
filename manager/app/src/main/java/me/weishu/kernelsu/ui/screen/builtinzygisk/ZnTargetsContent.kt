@@ -36,22 +36,31 @@ internal fun ZnModuleSupporting(targets: List<ZnTargetLine>) {
                 targets.size > 1 -> "$label (${target.target})"
                 else -> label
             }
-            ZnPrimaryStatus(name, target.pids)
+            ZnPrimaryStatus(name, target.pids, target.state)
         }
     }
 }
 
 @Composable
-private fun ZnPrimaryStatus(name: String, pids: List<Int>) {
+private fun znStateLabel(state: String): String = when (state) {
+    "injected" -> stringResource(R.string.fz_zn_state_injected)
+    "failed" -> stringResource(R.string.fz_zn_state_failed)
+    "crashed" -> stringResource(R.string.fz_zn_state_crashed)
+    else -> stringResource(R.string.fz_zn_state_unknown)
+}
+
+@Composable
+private fun ZnPrimaryStatus(name: String, pids: List<Int>, state: String) {
+    val stateText = znStateLabel(state)
     when {
         pids.isEmpty() -> {
             Text(
-                text = "$name · ${stringResource(R.string.fz_zn_not_running)}",
+                text = "$name · $stateText · ${stringResource(R.string.fz_zn_not_running)}",
             )
         }
         pids.size == 1 -> {
             Text(
-                text = "$name · ${stringResource(R.string.fz_zn_pids, pids.first().toString())}",
+                text = "$name · $stateText · ${stringResource(R.string.fz_zn_pids, pids.first().toString())}",
             )
         }
         else -> {
@@ -60,7 +69,7 @@ private fun ZnPrimaryStatus(name: String, pids: List<Int>) {
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    text = name,
+                    text = "$name · $stateText",
                     modifier = Modifier.weight(1f, fill = false),
                 )
                 ZnProcessCountTag(pids = pids)
@@ -84,7 +93,6 @@ private fun ZnProcessCountTag(pids: List<Int>) {
         },
         state = tooltipState,
     ) {
-        // Match module summary line height; skip the 48dp touch-target inflation.
         CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
             Surface(
                 onClick = { scope.launch { tooltipState.show() } },

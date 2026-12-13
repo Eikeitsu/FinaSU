@@ -6,6 +6,7 @@
 #include <linux/un.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include "logging.h"
 #include "misc.h"
@@ -387,6 +388,8 @@ bool rezygiskd_read_zn_modules(const char *program, struct zn_modules_list *list
   for (size_t i = 0; i < count; i++) {
     size_t idx = 0;
     char *lib_path = NULL;
+    char *mod_name = NULL;
+    uint8_t has_companion = 0;
     safe_read(read_size_t(fd, &idx), "zn module index", { free_zn_modules(list); return false; });
     lib_path = read_string(fd);
     if (!lib_path) {
@@ -394,8 +397,22 @@ bool rezygiskd_read_zn_modules(const char *program, struct zn_modules_list *list
       close(fd);
       return false;
     }
+    safe_read(read_uint8_t(fd, &has_companion), "zn has_companion", {
+      free(lib_path);
+      free_zn_modules(list);
+      return false;
+    });
+    mod_name = read_string(fd);
+    if (!mod_name) {
+      free(lib_path);
+      free_zn_modules(list);
+      close(fd);
+      return false;
+    }
     list->entries[i].index = idx;
     list->entries[i].lib_path = lib_path;
+    list->entries[i].mod_name = mod_name;
+    list->entries[i].has_companion = has_companion != 0;
     list->count++;
   }
 
@@ -408,6 +425,7 @@ void free_zn_modules(struct zn_modules_list *list) {
   if (list->entries) {
     for (size_t i = 0; i < list->count; i++) {
       free(list->entries[i].lib_path);
+      free(list->entries[i].mod_name);
     }
     free(list->entries);
   }
@@ -484,6 +502,21 @@ int rezygiskd_connect_zn_via_broker(int broker_fd) {
 
   close(sv[0]);
   return -1;
+}
+
+bool rezygiskd_report_zn_inject(size_t index, enum zn_inject_state state) {
+  int fd = rezygiskd_connect(1);
+  if (fd == -1) return false;
+
+  safe_write(write_uint8_t(fd, (uint8_t)ReportZnInjectResult), "ReportZnInjectResult action", return false);
+  safe_write(write_size_t(fd, index), "zn inject index", return false);
+  safe_write(write_uint8_t(fd, (uint8_t)state), "zn inject state", return false);
+  safe_write(write_uint32_t(fd, (uint32_t)getpid()), "zn inject pid", return false);
+
+  uint8_t ok = 0;
+  safe_read(read_uint8_t(fd, &ok), "zn inject report result", return false);
+  close(fd);
+  return ok == 1;
 }
 
 #undef safe_read

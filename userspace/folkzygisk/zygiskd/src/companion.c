@@ -44,7 +44,7 @@ zygisk_companion_entry load_module(int fd, bool is_zn) {
   if (is_zn) {
     struct zn_companion_module_abi *zn_comp =
         (struct zn_companion_module_abi *)dlsym(handle, "zn_companion_module");
-    if (zn_comp && zn_comp->target_api_version >= 1 && zn_comp->target_api_version <= 4 &&
+    if (zn_comp && zn_comp->target_api_version >= 3 && zn_comp->target_api_version <= 4 &&
         zn_comp->on_module_connected != NULL) {
       if (zn_comp->on_companion_loaded) {
         zn_comp->on_companion_loaded();
