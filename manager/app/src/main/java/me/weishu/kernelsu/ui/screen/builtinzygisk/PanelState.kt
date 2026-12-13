@@ -36,7 +36,7 @@ data class AbiRow(val bits: String, val label: Int, val reason: String?, val dae
 
 data class ModuleRow(val title: String, val abis: String)
 
-data class ZnTargetLine(val target: String, val pids: List<Int>) {
+data class ZnTargetLine(val target: String, val pids: List<Int>, val state: String = "unknown") {
     val processName: String
         get() = target.substringAfterLast('/').ifEmpty { target }
 
@@ -51,7 +51,9 @@ data class ZnTargetLine(val target: String, val pids: List<Int>) {
 
 data class ZnModuleGroup(val moduleTitle: String, val targets: List<ZnTargetLine>) {
     fun visibleTargets(expanded: Boolean) = if (expanded) targets else listOfNotNull(
-        targets.firstOrNull { it.pids.isNotEmpty() } ?: targets.firstOrNull(),
+        targets.firstOrNull { it.state == "injected" }
+            ?: targets.firstOrNull { it.pids.isNotEmpty() }
+            ?: targets.firstOrNull(),
     )
 }
 
@@ -119,7 +121,7 @@ fun mapStatus(status: FolkZygiskStatus, runtime: RuntimeStatus?): PanelState = w
             ZnModuleGroup(
                 moduleTitle = if (name == moduleId) name else "$name ($moduleId)",
                 targets = rows
-                    .map { ZnTargetLine(target = it.target, pids = it.pids) }
+                    .map { ZnTargetLine(target = it.target, pids = it.pids, state = it.state) }
                     .sortedWith(compareBy({ it.processName != "hyos_spawner" }, { it.target })),
             )
         },

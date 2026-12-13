@@ -97,11 +97,16 @@ data class FolkZygiskStatus(
                         val pids = if (pidsArray == null) emptyList() else {
                             List(pidsArray.length()) { pidsArray.getInt(it) }
                         }
+                        val state = item.optString("state").ifBlank { "unknown" }
+                        check(state in setOf("unknown", "injected", "failed", "crashed")) {
+                            "Unknown FolkZygisk zn state"
+                        }
                         FolkZygiskZnTarget(
                             target = item.getString("target"),
                             moduleId = moduleId,
                             moduleName = item.optString("module_name").ifBlank { moduleId },
                             pids = pids,
+                            state = state,
                         )
                     }
                 }.orEmpty(),
@@ -121,6 +126,7 @@ data class FolkZygiskZnTarget(
     val moduleId: String,
     val moduleName: String,
     val pids: List<Int>,
+    val state: String = "unknown",
 )
 
 data class RuntimeStatus(val abis: Map<String, AbiStatus>)

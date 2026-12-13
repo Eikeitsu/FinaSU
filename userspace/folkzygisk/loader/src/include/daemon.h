@@ -17,12 +17,20 @@ enum rezygiskd_actions {
   RemoveModule,
   ReadZnModules,
   RequestZnCompanionSocket,
-  RegisterZnCompanionBroker
+  RegisterZnCompanionBroker,
+  ReportZnInjectResult
+};
+
+enum zn_inject_state {
+  ZN_INJECT_FAILED = 0,
+  ZN_INJECT_OK = 1
 };
 
 struct zn_module_entry {
   size_t index;
   char *lib_path;
+  char *mod_name;
+  bool has_companion;
 };
 
 struct zn_modules_list {
@@ -92,5 +100,7 @@ int rezygiskd_connect_zn_companion(size_t index);
 bool rezygiskd_register_zn_broker(size_t index, int broker_fd);
 
 int rezygiskd_connect_zn_via_broker(int broker_fd);
+
+bool rezygiskd_report_zn_inject(size_t index, enum zn_inject_state state);
 
 #endif /* DAEMON_H */

@@ -35,6 +35,13 @@ struct ZygiskNextAPI {
   const struct ZygiskNextRuntime *(*getRuntime)(void);
 };
 
+static inline void *zn_plt_load_original(void **original) {
+  if (!original) return NULL;
+  void *value;
+  __atomic_load(original, &value, __ATOMIC_ACQUIRE);
+  return value;
+}
+
 struct ZygiskNextModule {
   int target_api_version;
   void (*onModuleLoaded)(void *self_handle, const struct ZygiskNextAPI *api);

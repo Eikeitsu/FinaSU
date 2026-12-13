@@ -456,6 +456,27 @@ bool plti_add_hook(struct plti *ctx, const char *lib_name, const char *name, voi
   return plti_internal_add_hook(ctx, lib_name, name, false, new_callback, backup);
 }
 
+size_t plti_count_plt_slots(struct plti *ctx, const char *lib_name, const char *name) {
+  if (!ctx || !lib_name || !name) return 0;
+
+  struct elf_info *target_info = NULL;
+  for (size_t i = 0; i < ctx->elf_image_count; i++) {
+    if (!strstr(ctx->elf_infos[i].path, lib_name)) continue;
+    target_info = &ctx->elf_infos[i];
+    break;
+  }
+  if (!target_info) return 0;
+
+  uintptr_t *plt_addrs = NULL;
+  size_t plt_addr_count = elfutil_find_plt_addr(&target_info->elf, name, &plt_addrs);
+  size_t usable = 0;
+  for (size_t i = 0; i < plt_addr_count; i++) {
+    if (plt_addrs[i]) usable++;
+  }
+  free(plt_addrs);
+  return usable;
+}
+
 /* WARN: We should only allow one hook per symbol, considering that multiple hooks WILL lead
            to (at least) one of the original addresses being lost */
 bool plti_add_hook_by_prefix(struct plti *ctx, const char *lib_name, const char *name_prefix, void *new_callback, void **backup) {

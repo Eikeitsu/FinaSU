@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 
 #include <linux/limits.h>
@@ -36,11 +37,25 @@ struct ZnModule {
   int companion_owner;
 };
 
+enum ZnInjectState {
+  ZN_INJECT_STATE_UNKNOWN = 0,
+  ZN_INJECT_STATE_FAILED = 1,
+  ZN_INJECT_STATE_INJECTED = 2
+};
+
+struct ZnInjectResult {
+  size_t zn_index;
+  enum ZnInjectState state;
+  pid_t pid;
+};
+
 struct Context {
   struct Module *modules;
   size_t len;
   struct ZnModule *zn_modules;
   size_t zn_len;
+  struct ZnInjectResult *zn_results;
+  size_t zn_result_len;
 };
 
 #define MAX_ZN_BROKERS 64
@@ -49,6 +64,93 @@ struct ZnBroker {
   int fd;
   size_t zn_index;
 };
+
+static const char *zn_state_name(enum ZnInjectState state) {
+  switch (state) {
+    case ZN_INJECT_STATE_INJECTED: return "injected";
+    case ZN_INJECT_STATE_FAILED: return "failed";
+    default: return "unknown";
+  }
+}
+
+static void fputs_json_string(FILE *fp, const char *s) {
+  fputc('"', fp);
+  if (s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+      if (*p == '"' || *p == '\\') fputc('\\', fp);
+      if (*p < 0x20) continue;
+      fputc((int)*p, fp);
+    }
+  }
+  fputc('"', fp);
+}
+
+static void persist_zn_inject_results(struct Context *context) {
+  char tmp_path[PATH_MAX];
+  snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", FOLKZYGISK_ZN_INJECT_FILE);
+
+  FILE *fp = fopen(tmp_path, "w");
+  if (!fp) {
+    PLOGE("fopen zn_inject tmp");
+    return;
+  }
+
+  fputc('[', fp);
+  bool first = true;
+  for (size_t i = 0; i < context->zn_result_len; i++) {
+    struct ZnInjectResult *r = &context->zn_results[i];
+    if (r->zn_index >= context->zn_len) continue;
+    struct ZnModule *zm = &context->zn_modules[r->zn_index];
+    if (!first) fputc(',', fp);
+    first = false;
+    fputc('{', fp);
+    fputs("\"module_id\":", fp);
+    fputs_json_string(fp, zm->mod_name);
+    fputs(",\"target\":", fp);
+    fputs_json_string(fp, zm->target);
+    fprintf(fp, ",\"state\":\"%s\",\"pid\":%d}", zn_state_name(r->state), (int)r->pid);
+  }
+  fputc(']', fp);
+  fputc('\n', fp);
+  fflush(fp);
+  if (fsync(fileno(fp)) != 0) {
+    PLOGE("fsync zn_inject tmp");
+  }
+  fclose(fp);
+
+  if (rename(tmp_path, FOLKZYGISK_ZN_INJECT_FILE) != 0) {
+    PLOGE("rename zn_inject");
+    unlink(tmp_path);
+  }
+}
+
+static bool peer_matches_zn_target(int client_fd, const struct ZnModule *zm) {
+  if (!zm || !zm->target) return false;
+
+  struct ucred cred;
+  socklen_t len = sizeof(cred);
+  memset(&cred, 0, sizeof(cred));
+  if (getsockopt(client_fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0 || cred.pid <= 0) {
+    return false;
+  }
+
+  char link_path[64];
+  snprintf(link_path, sizeof(link_path), "/proc/%d/exe", cred.pid);
+  char exe[PATH_MAX];
+  ssize_t n = readlink(link_path, exe, sizeof(exe) - 1);
+  if (n <= 0) return false;
+  exe[n] = '\0';
+
+  char resolved[PATH_MAX];
+  const char *prog = realpath(exe, resolved) ? resolved : exe;
+  if (zm->match_by_path) {
+    return strcmp(prog, zm->target) == 0;
+  }
+
+  const char *base = strrchr(prog, '/');
+  base = base ? base + 1 : prog;
+  return strcmp(base, zm->target) == 0;
+}
 
 static int read_broker_fd(int fd) {
   char cmsgbuf[CMSG_SPACE(sizeof(int))];
@@ -319,8 +421,10 @@ static void parse_zn_manifest(struct Context *restrict context, const char *mod_
       continue;
     }
 
-    if (strncmp(resolved_lib, resolved_mod_dir, mod_dir_len) != 0 ||
-        resolved_lib[mod_dir_len] != '/') {
+    bool absolute_lib = expanded_lib[0] == '/';
+    if (!absolute_lib &&
+        (strncmp(resolved_lib, resolved_mod_dir, mod_dir_len) != 0 ||
+         resolved_lib[mod_dir_len] != '/')) {
       LOGW("Skipping zn library outside module dir: %s", resolved_lib);
       continue;
     }
@@ -380,6 +484,8 @@ static void parse_zn_manifest(struct Context *restrict context, const char *mod_
 static void load_zn_modules(struct Context *restrict context) {
   context->zn_modules = NULL;
   context->zn_len = 0;
+  context->zn_results = NULL;
+  context->zn_result_len = 0;
 
   DIR *dir = opendir(PATH_MODULES_DIR);
   if (!dir) return;
@@ -429,6 +535,10 @@ static void free_modules(struct Context *restrict context) {
   free(context->zn_modules);
   context->zn_modules = NULL;
   context->zn_len = 0;
+
+  free(context->zn_results);
+  context->zn_results = NULL;
+  context->zn_result_len = 0;
 }
 
 static int create_daemon_socket(void) {
@@ -683,28 +793,35 @@ void zygiskd_start(char *restrict argv[]) {
             struct ZnModule *owner = (zm->companion_owner >= 0)
                 ? &context.zn_modules[zm->companion_owner]
                 : zm;
-            if (owner->companion >= 0 && !check_unix_socket(owner->companion, false)) {
-              LOGE(" - ZN companion for \"%s\" crashed", owner->mod_name);
-              close(owner->companion);
-              owner->companion = -1;
-            }
-            if (owner->companion < 0) {
-              owner->companion = spawn_companion(argv, owner->mod_name, owner->lib_fd, true);
-              if (owner->companion >= 0) {
-                LOGI(" - Spawned zn companion for \"%s\": %d", owner->mod_name, owner->companion);
-              } else {
-                LOGE(" - Failed to spawn zn companion for \"%s\"", owner->mod_name);
-              }
-            }
-            if (owner->companion >= 0) {
-              if (write_fd(owner->companion, child_fd) == -1) {
-                LOGE(" - Failed forwarding brokered zn companion fd for \"%s\"", owner->mod_name);
-                write_uint8_t(child_fd, 0);
+            if (!owner->has_companion) {
+              write_uint8_t(child_fd, 0);
+            } else if (!peer_matches_zn_target(child_fd, zm)) {
+              LOGE(" - ZN companion peer mismatch for \"%s\"", owner->mod_name);
+              write_uint8_t(child_fd, 0);
+            } else {
+              if (owner->companion >= 0 && !check_unix_socket(owner->companion, false)) {
+                LOGE(" - ZN companion for \"%s\" crashed", owner->mod_name);
                 close(owner->companion);
                 owner->companion = -1;
               }
-            } else {
-              write_uint8_t(child_fd, 0);
+              if (owner->companion < 0) {
+                owner->companion = spawn_companion(argv, owner->mod_name, owner->lib_fd, true);
+                if (owner->companion >= 0) {
+                  LOGI(" - Spawned zn companion for \"%s\": %d", owner->mod_name, owner->companion);
+                } else {
+                  LOGE(" - Failed to spawn zn companion for \"%s\"", owner->mod_name);
+                }
+              }
+              if (owner->companion >= 0) {
+                if (write_fd(owner->companion, child_fd) == -1) {
+                  LOGE(" - Failed forwarding brokered zn companion fd for \"%s\"", owner->mod_name);
+                  write_uint8_t(child_fd, 0);
+                  close(owner->companion);
+                  owner->companion = -1;
+                }
+              } else {
+                write_uint8_t(child_fd, 0);
+              }
             }
           } else {
             write_uint8_t(child_fd, 0);
@@ -1115,6 +1232,18 @@ void zygiskd_start(char *restrict argv[]) {
             LOGE("Failed writing zn module path.");
             break;
           }
+
+          struct ZnModule *owner = (zm->companion_owner >= 0)
+              ? &context.zn_modules[zm->companion_owner]
+              : zm;
+          uint8_t has_companion = owner->has_companion ? 1 : 0;
+          ret = write_uint8_t(client_fd, has_companion);
+          ASSURE_SIZE_WRITE("ReadZnModules", "has_companion", ret, sizeof(has_companion), break);
+
+          if (write_string(client_fd, zm->mod_name ? zm->mod_name : "") == -1) {
+            LOGE("Failed writing zn module name.");
+            break;
+          }
         }
 
         break;
@@ -1135,6 +1264,14 @@ void zygiskd_start(char *restrict argv[]) {
         struct ZnModule *owner = (zm->companion_owner >= 0)
             ? &context.zn_modules[zm->companion_owner]
             : zm;
+        if (!owner->has_companion || !peer_matches_zn_target(client_fd, zm)) {
+          LOGE(" - ZN companion denied for \"%s\" (declared=%d)",
+               owner->mod_name, owner->has_companion);
+          ret = write_uint8_t(client_fd, 0);
+          ASSURE_SIZE_WRITE("RequestZnCompanionSocket", "response", ret, sizeof(uint8_t), break);
+          break;
+        }
+
         if (owner->companion >= 0 && !check_unix_socket(owner->companion, false)) {
           LOGE(" - ZN companion for \"%s\" crashed", owner->mod_name);
           close(owner->companion);
@@ -1171,7 +1308,19 @@ void zygiskd_start(char *restrict argv[]) {
         ASSURE_SIZE_READ("RegisterZnCompanionBroker", "index", ret, sizeof(index), break);
 
         int broker_fd = read_fd(client_fd);
-        if (broker_fd < 0 || index >= context.zn_len || broker_count >= MAX_ZN_BROKERS) {
+        struct ZnModule *broker_zm = (index < context.zn_len)
+            ? &context.zn_modules[index]
+            : NULL;
+        struct ZnModule *broker_owner = NULL;
+        if (broker_zm) {
+          broker_owner = (broker_zm->companion_owner >= 0)
+              ? &context.zn_modules[broker_zm->companion_owner]
+              : broker_zm;
+        }
+        bool allowed = broker_fd >= 0 && broker_owner &&
+                       broker_count < MAX_ZN_BROKERS &&
+                       broker_owner->has_companion;
+        if (!allowed) {
           if (broker_fd >= 0) close(broker_fd);
           ret = write_uint8_t(client_fd, 0);
           ASSURE_SIZE_WRITE("RegisterZnCompanionBroker", "response", ret, sizeof(uint8_t), break);
@@ -1184,6 +1333,59 @@ void zygiskd_start(char *restrict argv[]) {
 
         ret = write_uint8_t(client_fd, 1);
         ASSURE_SIZE_WRITE("RegisterZnCompanionBroker", "response", ret, sizeof(uint8_t), break);
+        break;
+      }
+      case ReportZnInjectResult: {
+        size_t index = 0;
+        uint8_t state = 0;
+        uint32_t pid = 0;
+        ssize_t ret = read_size_t(client_fd, &index);
+        ASSURE_SIZE_READ("ReportZnInjectResult", "index", ret, sizeof(index), break);
+        ret = read_uint8_t(client_fd, &state);
+        ASSURE_SIZE_READ("ReportZnInjectResult", "state", ret, sizeof(state), break);
+        ret = read_uint32_t(client_fd, &pid);
+        ASSURE_SIZE_READ("ReportZnInjectResult", "pid", ret, sizeof(pid), break);
+
+        if (index >= context.zn_len) {
+          ret = write_uint8_t(client_fd, 0);
+          ASSURE_SIZE_WRITE("ReportZnInjectResult", "response", ret, sizeof(uint8_t), break);
+          break;
+        }
+
+        enum ZnInjectState mapped = (state == 1)
+            ? ZN_INJECT_STATE_INJECTED
+            : ZN_INJECT_STATE_FAILED;
+
+        bool updated = false;
+        for (size_t i = 0; i < context.zn_result_len; i++) {
+          if (context.zn_results[i].zn_index != index) continue;
+          if (context.zn_results[i].pid == (pid_t)pid ||
+              context.zn_results[i].state != ZN_INJECT_STATE_INJECTED) {
+            context.zn_results[i].state = mapped;
+            context.zn_results[i].pid = (pid_t)pid;
+            updated = true;
+          }
+          break;
+        }
+        if (!updated) {
+          struct ZnInjectResult *grown = realloc(
+              context.zn_results,
+              (context.zn_result_len + 1) * sizeof(*grown));
+          if (!grown) {
+            ret = write_uint8_t(client_fd, 0);
+            ASSURE_SIZE_WRITE("ReportZnInjectResult", "response", ret, sizeof(uint8_t), break);
+            break;
+          }
+          context.zn_results = grown;
+          context.zn_results[context.zn_result_len].zn_index = index;
+          context.zn_results[context.zn_result_len].state = mapped;
+          context.zn_results[context.zn_result_len].pid = (pid_t)pid;
+          context.zn_result_len++;
+        }
+
+        persist_zn_inject_results(&context);
+        ret = write_uint8_t(client_fd, 1);
+        ASSURE_SIZE_WRITE("ReportZnInjectResult", "response", ret, sizeof(uint8_t), break);
         break;
       }
     }

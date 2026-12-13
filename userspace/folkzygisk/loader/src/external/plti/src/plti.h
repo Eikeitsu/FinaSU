@@ -2,6 +2,7 @@
 #define PLTI_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <sys/types.h>
 
 
@@ -32,6 +33,9 @@ bool plti_add_manual_lib(struct plti *ctx, const char *lib_path, uintptr_t base_
 bool plti_add_hook(struct plti *ctx, const char *lib_name, const char *name, void *new_callback, void **backup);
 
 bool plti_add_hook_by_prefix(struct plti *ctx, const char *lib_name, const char *name_prefix, void *new_callback, void **backup);
+
+/* Returns the number of non-null JUMP_SLOT addresses for an exact symbol name. */
+size_t plti_count_plt_slots(struct plti *ctx, const char *lib_name, const char *name);
 
 bool plti_remove_hook(struct plti *ctx, const char *lib_name, const char *name, void **original_callback);
 
