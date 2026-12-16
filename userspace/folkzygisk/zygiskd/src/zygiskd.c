@@ -1244,6 +1244,12 @@ void zygiskd_start(char *restrict argv[]) {
             LOGE("Failed writing zn module name.");
             break;
           }
+
+          if (zm->lib_fd < 0 || write_fd(client_fd, zm->lib_fd) == -1) {
+            LOGE("Failed sending zn module fd for \"%s\".",
+                 zm->mod_name ? zm->mod_name : "?");
+            break;
+          }
         }
 
         break;

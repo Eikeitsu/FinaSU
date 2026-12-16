@@ -88,6 +88,7 @@ import com.itos.coui.effect.couiButtonFeedback
 import com.itos.coui.layout.CouiPageDefaults
 import com.itos.coui.menu.rememberCouiWindowBackdrop
 import com.itos.coui.theme.CouiTheme
+import com.itos.coui.segmentbutton.SegmentedControl
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -96,7 +97,6 @@ import me.weishu.kernelsu.data.modulestore.StoreModule
 import me.weishu.kernelsu.data.modulestore.StoreRepository
 import me.weishu.kernelsu.data.modulestore.StoreSourceKind
 import me.weishu.kernelsu.ui.component.coui.CompactSearchListSpacing
-import me.weishu.kernelsu.ui.component.coui.CouiSegmentedBar
 import me.weishu.kernelsu.ui.component.coui.ExpressiveScaffold
 import me.weishu.kernelsu.ui.component.coui.LocalManagerCouiBodyBackdrop
 import me.weishu.kernelsu.ui.component.coui.ManagerActionButton
@@ -141,7 +141,7 @@ fun ModuleRepoScreenCoui(
         topBarScrollBehavior = scrollBehavior,
         topBar = {
             SearchAppBar(
-                title = { Text(stringResource(R.string.module_repos)) },
+                title = stringResource(R.string.module_repos),
                 searchText = state.searchStatus.searchText,
                 onSearchTextChange = actions.onSearchTextChange,
                 onClearClick = actions.onClearSearch,
@@ -726,7 +726,7 @@ fun ModuleRepoDetailScreenCoui(
                 val tabInsets = Modifier.windowInsetsPadding(
                     WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
                 )
-                CouiSegmentedBar(
+                SegmentedControl(
                     modifier = Modifier
                         .fillMaxWidth()
                         .then(tabInsets)

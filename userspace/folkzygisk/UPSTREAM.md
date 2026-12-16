@@ -68,20 +68,28 @@ FinaSU modifications recorded below were made on 2026-10-11.
   registered. ksud must still provide runtime directory ownership/labeling,
   single-monitor locking, bounded readiness waiting and liveness validation.
 - Zygisk Next API v4: `zn_modules.txt` matching in `monitor.c` / `zygiskd`,
-  Bionic `dlopen` injector in `zn_api.c`, HyperOS runtime in `zn_hyos.c`.
-  Accepts module API v3/v4 only. `pltHook` is PLTI with unique JUMP_SLOT,
-  single owner, same-handler reverify, and `zn_plt_load_original`;
-  `inlineHook` / `inlineUnhook` are Dobby and require a single-threaded
-  process; symbols via `ElfImg` (IFUNC, `.gnu_debugdata`/xz-embedded, soname
-  via `dl_iterate_phdr`). Companion only when the manifest declares
-  `companion`, with `SOCK_DGRAM` broker plus peer/exe validation. Absolute
-  library paths are accepted; relative paths must stay under the module
-  directory. Each module directory ID loads once per process. HyOS (aarch64
-  `hyos_spawner`) installs a `selinux_android_setcontext` bridge before
-  registration and tears down when no HyOS module registers. Inject results
-  are reported to zygiskd and published as `zn_inject.json` for ksud/Manager
-  status. ZN inject falls back to remote memfd when `/data/adb` openat fails;
-  ksud sepolicy allows artd/installd tmpfs map of that memfd.
+  Bionic loader in `zn_api.c`, HyperOS runtime in `zn_hyos.c`. Accepts module
+  API v3/v4 only. Modules are sent as open FDs from zygiskd and loaded via
+  memfd + `android_dlopen_ext`. The linker owns the fd passed in, so the
+  loader dups it and names the memfd from the library file name, or from the
+  module directory when that file name is a shared ABI name
+  (path/`/proc/self/fd` fallbacks remain).
+  `pltHook` is PLTI with unique JUMP_SLOT, single owner, same-handler
+  reverify, and `zn_plt_load_original`; `inlineHook` / `inlineUnhook` are
+  Dobby and require a single-threaded process; symbols via `ElfImg` (IFUNC,
+  `.gnu_debugdata`/xz-embedded, soname via `dl_iterate_phdr`). Companion only
+  when the manifest declares `companion`, with `SOCK_DGRAM` broker plus
+  peer/exe validation. Absolute library paths are accepted; relative paths
+  must stay under the module directory. Each module directory ID loads once
+  per process (already-loaded reports inject OK, not failure). HyOS (aarch64
+  `hyos_spawner`) installs a `selinux_android_setcontext` and `fork` bridge
+  before registration and tears down when no HyOS module registers. A child
+  that already has a different uid at `fork` return receives the context the
+  parent applied; otherwise the callback stays on the child's `setcontext`.
+  Verbose zn/hyos success logs are debug-only under `NDEBUG`. Inject results are reported to
+  zygiskd and published as `zn_inject.json` for ksud/Manager status. ZN inject
+  falls back to remote memfd when `/data/adb` openat fails; ksud sepolicy
+  allows artd/installd tmpfs map of that memfd.
 
 The ksud startup guard is now wired to post-fs-data with a two-second readiness
 budget, current-boot attempt journal and a three-failed-boot latch. Safe mode
