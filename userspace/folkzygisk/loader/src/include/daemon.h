@@ -31,6 +31,7 @@ struct zn_module_entry {
   char *lib_path;
   char *mod_name;
   bool has_companion;
+  int lib_fd;
 };
 
 struct zn_modules_list {

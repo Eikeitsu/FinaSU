@@ -390,6 +390,8 @@ bool rezygiskd_read_zn_modules(const char *program, struct zn_modules_list *list
     char *lib_path = NULL;
     char *mod_name = NULL;
     uint8_t has_companion = 0;
+    int lib_fd = -1;
+    list->entries[i].lib_fd = -1;
     safe_read(read_size_t(fd, &idx), "zn module index", { free_zn_modules(list); return false; });
     lib_path = read_string(fd);
     if (!lib_path) {
@@ -409,10 +411,19 @@ bool rezygiskd_read_zn_modules(const char *program, struct zn_modules_list *list
       close(fd);
       return false;
     }
+    lib_fd = read_fd(fd);
+    if (lib_fd < 0) {
+      free(lib_path);
+      free(mod_name);
+      free_zn_modules(list);
+      close(fd);
+      return false;
+    }
     list->entries[i].index = idx;
     list->entries[i].lib_path = lib_path;
     list->entries[i].mod_name = mod_name;
     list->entries[i].has_companion = has_companion != 0;
+    list->entries[i].lib_fd = lib_fd;
     list->count++;
   }
 
@@ -426,6 +437,10 @@ void free_zn_modules(struct zn_modules_list *list) {
     for (size_t i = 0; i < list->count; i++) {
       free(list->entries[i].lib_path);
       free(list->entries[i].mod_name);
+      if (list->entries[i].lib_fd >= 0) {
+        close(list->entries[i].lib_fd);
+        list->entries[i].lib_fd = -1;
+      }
     }
     free(list->entries);
   }

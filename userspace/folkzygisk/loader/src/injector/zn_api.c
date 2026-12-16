@@ -1,4 +1,6 @@
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <link.h>
 #include <pthread.h>
@@ -8,10 +10,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+#include <android/dlext.h>
 
 #ifndef PATH_MAX
 #include <linux/limits.h>
+#endif
+
+#ifndef NAME_MAX
+#define NAME_MAX 255
+#endif
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
 #endif
 
 #include "daemon.h"
@@ -434,6 +447,140 @@ static void report_result(size_t index, enum zn_inject_state state) {
   }
 }
 
+static const char *path_basename(const char *path) {
+  if (!path || path[0] == '\0') return "lib.so";
+  const char *slash = strrchr(path, '/');
+  const char *base = slash ? slash + 1 : path;
+  return base[0] ? base : "lib.so";
+}
+
+static bool generic_so_name(const char *base) {
+  return strcmp(base, "arm64-v8a.so") == 0 || strcmp(base, "armeabi-v7a.so") == 0 ||
+         strcmp(base, "x86.so") == 0 || strcmp(base, "x86_64.so") == 0 ||
+         strcmp(base, "zygisk.so") == 0 || strcmp(base, "lib.so") == 0;
+}
+
+static bool generic_dir_name(const char *name) {
+  return strcmp(name, "zygisk") == 0 || strcmp(name, "lib") == 0 ||
+         strcmp(name, "lib64") == 0 || strcmp(name, "bin") == 0 ||
+         strcmp(name, "arm64-v8a") == 0 || strcmp(name, "armeabi-v7a") == 0;
+}
+
+static void library_load_name(const char *lib_path, char *out, size_t out_size) {
+  const char *base = path_basename(lib_path);
+  if (!lib_path || !generic_so_name(base)) {
+    snprintf(out, out_size, "%s", base);
+    return;
+  }
+
+  char tmp[PATH_MAX];
+  snprintf(tmp, sizeof(tmp), "%s", lib_path);
+  char *slash = strrchr(tmp, '/');
+  if (!slash) {
+    snprintf(out, out_size, "%s", base);
+    return;
+  }
+  *slash = '\0';
+
+  const char *dir = "lib";
+  for (int i = 0; i < 4; i++) {
+    char *sep = strrchr(tmp, '/');
+    const char *part = sep ? sep + 1 : tmp;
+    if (part[0] != '\0' && !generic_dir_name(part)) {
+      dir = part;
+      break;
+    }
+    if (!sep) break;
+    *sep = '\0';
+  }
+  snprintf(out, out_size, "%s.so", dir);
+}
+
+static int zn_memfd_from_fd(int src_fd, const char *name) {
+  if (src_fd < 0) return -1;
+
+  int memfd = (int)syscall(__NR_memfd_create, name && name[0] ? name : "lib.so", MFD_CLOEXEC);
+  if (memfd < 0) {
+    PLOGE("zn: memfd_create");
+    return -1;
+  }
+
+  if (lseek(src_fd, 0, SEEK_SET) < 0) {
+    PLOGE("zn: lseek library fd");
+    close(memfd);
+    return -1;
+  }
+
+  char buf[16384];
+  for (;;) {
+    ssize_t n = read(src_fd, buf, sizeof(buf));
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      PLOGE("zn: read library fd");
+      close(memfd);
+      return -1;
+    }
+    if (n == 0) break;
+
+    size_t off = 0;
+    while (off < (size_t)n) {
+      ssize_t w = write(memfd, buf + off, (size_t)n - off);
+      if (w < 0) {
+        if (errno == EINTR) continue;
+        PLOGE("zn: write memfd");
+        close(memfd);
+        return -1;
+      }
+      off += (size_t)w;
+    }
+  }
+
+  if (lseek(memfd, 0, SEEK_SET) < 0) {
+    PLOGE("zn: lseek memfd");
+    close(memfd);
+    return -1;
+  }
+  return memfd;
+}
+
+static void *zn_dlopen_library(int lib_fd, const char *lib_path, size_t daemon_index) {
+  (void)daemon_index;
+  char base[NAME_MAX];
+  library_load_name(lib_path, base, sizeof(base));
+  if (lib_fd >= 0) {
+    int load_fd = zn_memfd_from_fd(lib_fd, base);
+    if (load_fd >= 0) {
+      int linker_fd = fcntl(load_fd, F_DUPFD_CLOEXEC, 0);
+      if (linker_fd >= 0) {
+        android_dlextinfo info = {
+          .flags = ANDROID_DLEXT_USE_LIBRARY_FD,
+          .library_fd = linker_fd,
+        };
+        void *handle = android_dlopen_ext(base, RTLD_NOW | RTLD_LOCAL, &info);
+        if (handle) {
+          close(load_fd);
+          return handle;
+        }
+        LOGW("zn: android_dlopen_ext(memfd) failed: %s", dlerror());
+      }
+      close(load_fd);
+    }
+
+    char fd_path[64];
+    snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", lib_fd);
+    void *handle = dlopen(fd_path, RTLD_NOW | RTLD_LOCAL);
+    if (handle) return handle;
+    LOGW("zn: dlopen(fd) failed: %s", dlerror());
+  }
+
+  if (lib_path && lib_path[0] != '\0') {
+    void *handle = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+    if (handle) return handle;
+    LOGE("zn: dlopen(%s) failed: %s", base, dlerror());
+  }
+  return NULL;
+}
+
 void zn_entry(void) {
   char program[PATH_MAX];
   ssize_t n = readlink("/proc/self/exe", program, sizeof(program) - 1);
@@ -461,27 +608,31 @@ void zn_entry(void) {
     return;
   }
 
-  LOGI("zn: %s matched %zu module(s)", prog, list.count);
+  LOGD("zn: %s matched %zu module(s)", prog, list.count);
 
   for (size_t i = 0; i < list.count; i++) {
     const char *lib_path = list.entries[i].lib_path;
     const char *mod_name = list.entries[i].mod_name;
     size_t daemon_index = list.entries[i].index;
     bool has_companion = list.entries[i].has_companion;
+    int lib_fd = list.entries[i].lib_fd;
 
     pthread_mutex_lock(&g_loaded_lock);
     bool already = module_id_already_loaded(mod_name);
     pthread_mutex_unlock(&g_loaded_lock);
     if (already) {
-      LOGW("zn: module id %s already loaded, skipping %s",
-           mod_name ? mod_name : "?", lib_path);
-      report_result(daemon_index, ZN_INJECT_FAILED);
+      LOGD("zn: module id %s already loaded, skipping",
+           mod_name ? mod_name : "?");
+      report_result(daemon_index, ZN_INJECT_OK);
       continue;
     }
 
-    void *handle = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+    void *handle = zn_dlopen_library(lib_fd, lib_path, daemon_index);
+    if (lib_fd >= 0) {
+      close(lib_fd);
+      list.entries[i].lib_fd = -1;
+    }
     if (!handle) {
-      LOGE("zn: dlopen %s failed: %s", lib_path, dlerror());
       report_result(daemon_index, ZN_INJECT_FAILED);
       continue;
     }
@@ -489,7 +640,8 @@ void zn_entry(void) {
     struct ZygiskNextModule *mod = (struct ZygiskNextModule *)dlsym(handle, "zn_module");
     if (!mod || mod->target_api_version < 3 ||
         mod->target_api_version > ZYGISK_NEXT_API_VERSION) {
-      LOGE("zn: invalid zn_module in %s (api=%d)", lib_path,
+      LOGE("zn: invalid zn_module in %s (api=%d)",
+           mod_name ? mod_name : "?",
            mod ? mod->target_api_version : -1);
       dlclose(handle);
       report_result(daemon_index, ZN_INJECT_FAILED);
@@ -506,7 +658,8 @@ void zn_entry(void) {
         } else {
           close(sv[0]);
           close(sv[1]);
-          LOGW("zn: broker register failed for %s", lib_path);
+          LOGW("zn: broker register failed for %s",
+               mod_name ? mod_name : "?");
         }
       } else {
         PLOGE("zn: socketpair for broker");
@@ -522,7 +675,8 @@ void zn_entry(void) {
     pthread_mutex_unlock(&g_loaded_lock);
 
     if (!registered) {
-      LOGE("zn: failed to register loaded module %s", lib_path);
+      LOGE("zn: failed to register loaded module %s",
+           mod_name ? mod_name : "?");
       if (broker_fd >= 0) close(broker_fd);
       dlclose(handle);
       report_result(daemon_index, ZN_INJECT_FAILED);
@@ -530,7 +684,7 @@ void zn_entry(void) {
     }
 
     if (mod->onModuleLoaded) {
-      LOGI("zn: calling onModuleLoaded for %s", lib_path);
+      LOGD("zn: calling onModuleLoaded for %s", mod_name ? mod_name : "?");
       mod->onModuleLoaded(handle, api_for_version(mod->target_api_version));
     }
 

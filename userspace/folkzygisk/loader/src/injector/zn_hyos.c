@@ -45,8 +45,16 @@ static bool g_hyos_plti_ready = false;
 static char *g_plt_lib_name = NULL;
 static void *g_plt_original = NULL;
 
+typedef pid_t (*fork_fn)(void);
+
 static selinux_setcontext_fn g_orig_setcontext = NULL;
 static void *g_inline_setcontext_target = NULL;
+static fork_fn g_orig_fork = NULL;
+static void *g_fork_plt_original = NULL;
+static uid_t g_spawner_uid = 0;
+static bool g_stash_valid = false;
+static char g_stash_pkg[256];
+static char g_stash_seinfo[512];
 
 static pid_t current_raw_pid(void) {
   return (pid_t)syscall(SYS_getpid);
@@ -87,25 +95,38 @@ static const struct ZygiskNextRuntime g_hyos_runtime = {
   .registerModule = hyos_register_module,
 };
 
+static void remove_plt_hook(const char *symbol, void **original) {
+  if (!g_hyos_plti_ready || !g_plt_lib_name || !original || !*original) return;
+  plti_remove_hook(&g_hyos_plti, g_plt_lib_name, symbol, original);
+  *original = NULL;
+}
+
 static void uninstall_hooks(void) {
   if (g_inline_setcontext_target) {
     DobbyDestroy(g_inline_setcontext_target);
     g_inline_setcontext_target = NULL;
   }
 
+  remove_plt_hook("selinux_android_setcontext", &g_plt_original);
+  remove_plt_hook("fork", &g_fork_plt_original);
+  g_orig_fork = NULL;
+
   if (g_hyos_plti_ready) {
-    if (g_plt_lib_name && g_plt_original) {
-      plti_remove_hook(&g_hyos_plti, g_plt_lib_name, "selinux_android_setcontext",
-                       &g_plt_original);
-    }
     plti_deinit(&g_hyos_plti);
     g_hyos_plti_ready = false;
   }
 
   free(g_plt_lib_name);
   g_plt_lib_name = NULL;
-  g_plt_original = NULL;
   g_orig_setcontext = NULL;
+}
+
+static void stash_specialize(const char *seinfo, const char *pkgname) {
+  pthread_mutex_lock(&g_hyos_lock);
+  snprintf(g_stash_pkg, sizeof(g_stash_pkg), "%s", pkgname ? pkgname : "");
+  snprintf(g_stash_seinfo, sizeof(g_stash_seinfo), "%s", seinfo ? seinfo : "");
+  g_stash_valid = true;
+  pthread_mutex_unlock(&g_hyos_lock);
 }
 
 static bool ends_with(const char *s, const char *suffix) {
@@ -186,7 +207,7 @@ static void dispatch_app_specialized(const char *seinfo, const char *pkgname) {
     .se_info = se_info_buf,
   };
 
-  LOGI("zn_hyos: specialize process=%s package=%s modules=%zu",
+  LOGD("zn_hyos: specialize process=%s package=%s modules=%zu",
        process_buf, package_buf, module_count);
   for (size_t i = 0; i < module_count; i++) {
     if (modules[i].onAppSpecialized) {
@@ -195,26 +216,81 @@ static void dispatch_app_specialized(const char *seinfo, const char *pkgname) {
   }
 }
 
+static pid_t hook_fork(void) {
+  fork_fn orig = g_orig_fork;
+  if (!orig) return -1;
+
+  pid_t pid = orig();
+  if (pid != 0) return pid;
+
+  pthread_mutex_t fresh_lock = PTHREAD_MUTEX_INITIALIZER;
+  g_hyos_lock = fresh_lock;
+
+  bool fire = false;
+  char pkg[256];
+  char seinfo[512];
+  if (!g_hyos_fired && g_stash_valid && getuid() != g_spawner_uid) {
+    snprintf(pkg, sizeof(pkg), "%s", g_stash_pkg);
+    snprintf(seinfo, sizeof(seinfo), "%s", g_stash_seinfo);
+    fire = true;
+  }
+  if (fire) {
+    dispatch_app_specialized(seinfo, pkg);
+    uninstall_hooks();
+  }
+  return 0;
+}
+
 static int hook_selinux_android_setcontext(uid_t uid, bool is_system_server,
                                            const char *seinfo, const char *pkgname) {
   selinux_setcontext_fn orig = g_orig_setcontext;
   int rc = orig ? orig(uid, is_system_server, seinfo, pkgname) : -1;
+  if (rc != 0) {
+    if (zn_hyos_in_child()) {
+      LOGW("zn_hyos: selinux_android_setcontext failed (%d)", rc);
+    }
+    return rc;
+  }
 
-  if (!zn_hyos_in_child()) return rc;
-
-  if (rc == 0) {
-    uninstall_hooks();
+  if (zn_hyos_in_child()) {
     dispatch_app_specialized(seinfo, pkgname);
-  } else {
-    LOGW("zn_hyos: selinux_android_setcontext failed (%d)", rc);
+    uninstall_hooks();
+    return rc;
+  }
+
+  if (!is_spawner_label(pkgname, false)) {
+    stash_specialize(seinfo, pkgname);
   }
   return rc;
+}
+
+static bool install_spawner_fork(const char *name) {
+  if (g_fork_plt_original || !g_hyos_plti_ready) return g_fork_plt_original != NULL;
+
+  void *fork_orig = NULL;
+  if (!plti_add_hook(&g_hyos_plti, name, "fork", (void *)hook_fork, &fork_orig) || !fork_orig) {
+    return false;
+  }
+
+  if (!g_plt_lib_name) {
+    char *lib_dup = strdup(name);
+    if (!lib_dup) {
+      plti_remove_hook(&g_hyos_plti, name, "fork", &fork_orig);
+      return false;
+    }
+    g_plt_lib_name = lib_dup;
+  }
+
+  g_orig_fork = (fork_fn)fork_orig;
+  g_fork_plt_original = fork_orig;
+  LOGD("hyos: hooked fork via PLT in %s", name);
+  return true;
 }
 
 static int phdr_install_setcontext(struct dl_phdr_info *info, size_t size, void *data) {
   (void)size;
   bool *hooked = (bool *)data;
-  if (!info || *hooked) return *hooked ? 1 : 0;
+  if (!info || (*hooked && g_fork_plt_original)) return 1;
 
   const char *name = info->dlpi_name ? info->dlpi_name : "";
   if (!is_spawner_label(name, true)) return 0;
@@ -223,23 +299,26 @@ static int phdr_install_setcontext(struct dl_phdr_info *info, size_t size, void 
   uintptr_t ehdr_addr = elf_phdr_ehdr_addr(info);
   if (!plti_add_manual_lib(&g_hyos_plti, name, ehdr_addr)) return 0;
 
-  char *lib_dup = strdup(name);
-  if (!lib_dup) return 0;
-
-  void *orig = NULL;
-  if (!plti_add_hook(&g_hyos_plti, lib_dup, "selinux_android_setcontext",
-                     (void *)hook_selinux_android_setcontext, &orig) ||
-      !orig) {
-    free(lib_dup);
-    return 0;
+  if (!*hooked) {
+    char *lib_dup = strdup(name);
+    if (lib_dup) {
+      void *orig = NULL;
+      if (plti_add_hook(&g_hyos_plti, lib_dup, "selinux_android_setcontext",
+                        (void *)hook_selinux_android_setcontext, &orig) &&
+          orig) {
+        g_plt_lib_name = lib_dup;
+        g_plt_original = orig;
+        g_orig_setcontext = (selinux_setcontext_fn)orig;
+        *hooked = true;
+        LOGD("hyos: hooked selinux_android_setcontext via PLT in %s", name);
+      } else {
+        free(lib_dup);
+      }
+    }
   }
 
-  g_plt_lib_name = lib_dup;
-  g_plt_original = orig;
-  g_orig_setcontext = (selinux_setcontext_fn)orig;
-  *hooked = true;
-  LOGI("hyos: hooked selinux_android_setcontext via PLT in %s", name);
-  return 1;
+  install_spawner_fork(name);
+  return (*hooked || g_fork_plt_original) ? 1 : 0;
 }
 
 static void *resolve_setcontext_addr(void) {
@@ -276,7 +355,7 @@ static bool install_inline_setcontext_hook(void) {
 
   g_orig_setcontext = (selinux_setcontext_fn)orig;
   g_inline_setcontext_target = target;
-  LOGI("hyos: hooked selinux_android_setcontext via inline at %p", target);
+  LOGD("hyos: hooked selinux_android_setcontext via inline at %p", target);
   return true;
 }
 
@@ -286,7 +365,7 @@ static bool install_bridge(void) {
   if (plti_init(&g_hyos_plti)) {
     g_hyos_plti_ready = true;
     dl_iterate_phdr(phdr_install_setcontext, &hooked);
-    if (!hooked) {
+    if (!hooked && !g_fork_plt_original) {
       plti_deinit(&g_hyos_plti);
       g_hyos_plti_ready = false;
     }
@@ -312,6 +391,8 @@ bool zn_hyos_prepare(void) {
 #else
   pthread_mutex_lock(&g_hyos_lock);
   g_spawner_pid = current_raw_pid();
+  g_spawner_uid = getuid();
+  g_stash_valid = false;
   g_hyos_active = true;
   g_hyos_registration_open = false;
   g_hyos_bridge_ok = false;
@@ -331,7 +412,7 @@ bool zn_hyos_prepare(void) {
   g_hyos_bridge_ok = true;
   g_hyos_registration_open = true;
   pthread_mutex_unlock(&g_hyos_lock);
-  LOGI("hyos: bridge ready");
+  LOGD("hyos: bridge ready");
   return true;
 #endif
 }
@@ -354,11 +435,11 @@ void zn_hyos_finish(void) {
     g_hyos_module_count = 0;
     g_spawner_pid = -1;
     pthread_mutex_unlock(&g_hyos_lock);
-    LOGI("hyos: no registered modules; torn down");
+    LOGD("hyos: no registered modules; torn down");
     return;
   }
 
-  LOGI("hyos: finish with %zu module(s)", module_count);
+  LOGD("hyos: finish with %zu module(s)", module_count);
 }
 
 bool zn_hyos_is_active(void) {
