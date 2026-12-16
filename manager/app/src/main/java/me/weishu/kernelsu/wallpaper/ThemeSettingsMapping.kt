@@ -26,7 +26,7 @@ internal object ThemeSettingsMapping {
     // Applied to old/config-only themes. Language is intentionally absent: a missing language
     // field keeps the user's locale, while an explicit empty field resets it.
     val importDefaults: Map<String, Any> = mapOf(
-        "customColor" to "indigo", "homeLayoutStyle" to HomeLayoutStyle.GRID, "statsTopLayout" to "list",
+        "customColor" to "indigo", "homeLayoutStyle" to HomeLayoutStyle.CIRCLE, "statsTopLayout" to "list",
         "nightModeEnabled" to true, "nightModeFollowSys" to true, "useSystemDynamicColor" to true,
         "colorGenerationMode" to "classic", "colorStandard" to "MD3_2021",
         "colorStyle" to "TONAL_SPOT", "colorContrast" to "STANDARD",
@@ -111,7 +111,10 @@ internal object ThemeSettingsMapping {
         }
         if (json.has("statsTopLayout")) repo.statsTopLayout = json.getString("statsTopLayout")
         if (json.has("isListWorkingCardModeHidden")) repo.listWorkingCardModeHidden = json.getBoolean("isListWorkingCardModeHidden")
-        repo.uiSkin = UiSkin.fromValue(json.optString(KEY_UI_STYLE))
+        repo.uiSkin = when (json.optString(KEY_UI_STYLE)) {
+            UI_STYLE_NATIVE -> UiSkin.COUI
+            else -> UiSkin.MATERIAL
+        }
     }
 
     /**
@@ -128,7 +131,7 @@ internal object ThemeSettingsMapping {
         repo.colorContrast = "STANDARD"
         repo.statsTopLayout = "list"
         repo.listWorkingCardModeHidden = false
-        repo.uiSkin = UiSkin.COUI
+        repo.uiSkin = UiSkin.MATERIAL
     }
 
     fun applyLanguage(json: JSONObject) {
