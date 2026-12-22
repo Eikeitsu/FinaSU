@@ -1,6 +1,9 @@
 #include "daemon.h"
+#include "folkzygisk_paths.h"
 #include "logging.h"
 #include "misc.h"
+
+#include <sys/stat.h>
 
 #include "hook.h"
 #include "ptrace_clear.h"
@@ -22,7 +25,7 @@ static int zn_main_trampoline(int argc, char **argv, char **envp) {
 }
 
 __attribute__((visibility("default")))
-void *entry(void *addr, size_t size, int inject_flags, void *orig_main) {
+void *entry(void *addr, size_t size, int inject_flags, void *orig_main, int clear_ptrace_msg) {
   bool is_tango = (inject_flags & INJECT_FLAG_TANGO) != 0;
   bool is_zn = (inject_flags & INJECT_FLAG_ZN) != 0;
 
@@ -34,8 +37,9 @@ void *entry(void *addr, size_t size, int inject_flags, void *orig_main) {
   if (is_zn) {
     g_zn_orig_main = (main_fn_t)orig_main;
 
-    struct kernel_version version = parse_kversion();
-    if (version.major > 3 || (version.major == 3 && version.minor >= 8)) {
+    if (clear_ptrace_msg) {
+      LOGD("Stale ptrace_message detected, sending seccomp event");
+
       perform_ptrace_message_clear();
     }
 
@@ -43,12 +47,21 @@ void *entry(void *addr, size_t size, int inject_flags, void *orig_main) {
     return (void *)zn_main_trampoline;
   }
 
+  struct stat self_stat;
+  if (stat(FOLKZYGISK_ENGINE_DIR "/lib" LP_SELECT("", "64") "/libzygisk.so", &self_stat) != 0) {
+    PLOGE("Failed to stat self library");
+
+    return NULL;
+  }
+
+  self_dev = self_stat.st_dev;
+  self_ino = self_stat.st_ino;
+
   LOGD("start plt hooking");
   hook_functions();
 
-  struct kernel_version version = parse_kversion();
-  if (version.major > 3 || (version.major == 3 && version.minor >= 8)) {
-    LOGD("Supported kernel version %d.%d.%d, sending seccomp event", version.major, version.minor, version.patch);
+  if (clear_ptrace_msg) {
+    LOGD("Stale ptrace_message detected, sending seccomp event");
 
     perform_ptrace_message_clear();
   }
