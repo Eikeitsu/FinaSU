@@ -11,5 +11,7 @@
 #define FOLKZYGISK_MONITOR_LOCK FOLKZYGISK_RUNTIME_DIR "/monitor.lock"
 #define FOLKZYGISK_DAEMON_BASE FOLKZYGISK_ENGINE_DIR "/bin/zygiskd"
 #define FOLKZYGISK_TRACER_BASE FOLKZYGISK_ENGINE_DIR "/bin/zygisk-ptrace"
+#define FOLKZYGISK_ZN_MODULES_DIR "/data/adb/modules"
+#define FOLKZYGISK_ZN_HYPEROS_SPAWNER "/system_ext/bin/hyos_spawner"
 
 #endif
