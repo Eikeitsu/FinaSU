@@ -95,6 +95,25 @@ bool inject_on_main(int pid, const char *lib_path, uintptr_t libc_init_target, u
     return false;
   }
 
+  /* INFO: Linux had a bug where in some paths ptrace_message would not be cleared (#191, #171).
+             For Linux 5.3+, it can be fixed with a stop + resume. However, older kernels require
+             a seccomp filter to be fixed.
+            
+            However, a seccomp filter can be detected because there's a hardcoded limit for how
+              many can be set. So, despite being only made when it cannot be analyzed in /proc/self/status,
+              an app can count how many it needs to create to reach the limit to know how many were installed.
+              
+            So, to not set the filter needlessly, we can just check if the stale message is there, so it does not
+              depend on checking versions, since old kernels may have the backported fix. */
+  unsigned long ptrace_msg = 0;
+  if (ptrace(PTRACE_GETEVENTMSG, pid, 0, &ptrace_msg) == -1) {
+    PLOGE("Failed to get ptrace message");
+
+    return false;
+  }
+
+  LOGD("ptrace message: %lu", ptrace_msg);
+
   struct user_regs_struct regs = { 0 };
   if (!get_regs(pid, &regs)) {
     LOGE("Failed to get regs after GOT break");
@@ -157,13 +176,14 @@ bool inject_on_main(int pid, const char *lib_path, uintptr_t libc_init_target, u
 
   uintptr_t orig_main = (inject_flags & INJECT_FLAG_ZN) ? get_libc_init_main_arg(pid, &backup) : 0;
 
-  long args[4] = {
+  long args[5] = {
     (long)remote_base,
     (long)remote_size,
     (long)inject_flags,
-    (long)orig_main
+    (long)orig_main,
+    ptrace_msg != 0 ? 1 : 0
   };
-  uintptr_t entry_ret = remote_call(pid, &regs, injector_entry, (uintptr_t)libc_return_addr, args, 4);
+  uintptr_t entry_ret = remote_call(pid, &regs, injector_entry, (uintptr_t)libc_return_addr, args, 5);
 
   bool injector_ok = false;
   #if defined(__arm__)
