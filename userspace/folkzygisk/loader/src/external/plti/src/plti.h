@@ -34,7 +34,6 @@ bool plti_add_hook(struct plti *ctx, const char *lib_name, const char *name, voi
 
 bool plti_add_hook_by_prefix(struct plti *ctx, const char *lib_name, const char *name_prefix, void *new_callback, void **backup);
 
-/* Returns the number of non-null JUMP_SLOT addresses for an exact symbol name. */
 size_t plti_count_plt_slots(struct plti *ctx, const char *lib_name, const char *name);
 
 bool plti_remove_hook(struct plti *ctx, const char *lib_name, const char *name, void **original_callback);

@@ -67,25 +67,51 @@ modifications below date from 2026-10-11, last updated 2026-12-20.
   registered. ksud must still provide runtime directory ownership/labeling,
   single-monitor locking, bounded readiness waiting and liveness validation.
 - Zygisk Next API v4: `zn_modules.txt` matching in `monitor.c` / `zygiskd`,
-  Bionic loader in `zn_api.c`, HyperOS runtime in `zn_hyos.c`. Accepts module
-  API v3/v4 only. Modules are sent as open FDs from zygiskd and loaded via
-  memfd + `android_dlopen_ext`. The linker owns the fd passed in, so the
-  loader dups it and names the memfd from the library file name, or from the
-  module directory when that file name is a shared ABI name
-  (path/`/proc/self/fd` fallbacks remain).
-  `pltHook` is PLTI with unique JUMP_SLOT, single owner, same-handler
-  reverify, and `zn_plt_load_original`; `inlineHook` / `inlineUnhook` are
-  Dobby and require a single-threaded process; symbols via `ElfImg` (IFUNC,
-  `.gnu_debugdata`/xz-embedded, soname via `dl_iterate_phdr`). Companion only
-  when the manifest declares `companion`, with `SOCK_DGRAM` broker plus
-  peer/exe validation. Absolute library paths are accepted; relative paths
-  must stay under the module directory. Each module directory ID loads once
-  per process (already-loaded reports inject OK, not failure). HyOS (aarch64
-  `hyos_spawner`) installs a `selinux_android_setcontext` and `fork` bridge
-  before registration and tears down when no HyOS module registers. A child
-  that already has a different uid at `fork` return receives the context the
-  parent applied; otherwise the callback stays on the child's `setcontext`.
-  Verbose zn/hyos success logs are debug-only under `NDEBUG`. Inject results are reported to
+  Bionic loader in `zn_api.c`, HyperOS runtime in `zn_hyperos.c`. The manifest
+  (`zn_modules.txt`) is parsed by one shared header, `include/zn_manifest.h`,
+  used by the monitor, zygiskd and the loader: the library is the last token
+  that is not `companion`, a line may carry several `name=`/`path=` targets and
+  `companion`, `$moduleId`/`${moduleId}` expand in the library, and the
+  monitor snapshots the manifest once instead of rescanning on every exec.
+  Accepts module API v1-v4 and hands each module the API table of its own
+  version (a version never exposes entries added later). Modules are sent as
+  open FDs from zygiskd and copied (`sendfile`, `pread64` fallback) into a
+  memfd for `android_dlopen_ext` under a process-unique load name. With
+  `ANDROID_DLEXT_USE_LIBRARY_FD` the linker does not own or close the fd, so
+  the loader closes the memfd itself right after loading (path and
+  `/proc/self/fd` fallbacks remain).
+  `pltHook` is PLTI behind a per-(image, symbol) hook chain: several owners
+  (modules and the HyperOS bridge) can hook the same symbol, each gets the
+  previous handler as its original, and passing an original back as the
+  handler unhooks that node (the newest node hands the GOT slot back, an inner
+  node re-points the next node's original, which is published through the
+  cell `zn_plt_load_original` reads atomically). `inlineHook` / `inlineUnhook`
+  are Dobby (no single-thread requirement; only targets hooked through the
+  API can be unhooked through it); symbols via `ElfImg` (IFUNC,
+  `.gnu_debugdata`/xz-embedded, soname via `dl_iterate_phdr`). The API locks
+  are reset in forked children through a `pthread_atfork` child handler
+  (resolved with `dlsym`, so the library needs no `__dso_handle`).
+  Companion only when the manifest declares `companion`. zygiskd decides
+  everything from `SO_PEERCRED` (never from client-supplied pid or program
+  path): `ReadZnModules`, companion requests, broker registration and inject
+  reports are all checked against the peer's `/proc/<pid>/exe`. The
+  `SOCK_DGRAM` broker (HyperOS only) is keyed by (module, pid), dead owners are
+  dropped on the next registration and received fds are `CLOEXEC`. ZN
+  companions own and close their client fd. Absolute library paths are
+  accepted; relative paths must stay under the module directory. Each library
+  loads once per process (already-loaded reports inject OK, not failure).
+  HyperOS (aarch64 `hyos_spawner`) runtime: the bridge is installed lazily on the
+  first successful `registerModule` (a spawner with no HyperOS module is never
+  touched), `onAppSpecialized` fires once, only in the specialized child, after
+  `selinux_android_setcontext` succeeded for a non-system-server process, and
+  the full process name comes from `/proc/self/cmdline`, then the
+  `pthread_setname_np` name, then `comm`. Hooks (`selinux_android_setcontext`
+  via the shared PLT chain with an inline fallback, optional
+  `pthread_setname_np`) are removed in the child before module code runs.
+  Child detection is by pid, so no `fork` hook is needed. A pre-started
+  `hyos_spawner` is only restarted by the monitor while `sys.boot_completed`
+  is not yet `1`.
+  Verbose zn/hyperos success logs are debug-only under `NDEBUG`. Inject results are reported to
   zygiskd and published as `zn_inject.json` for ksud/Manager status. ZN inject
   falls back to remote memfd when `/data/adb` openat fails; ksud sepolicy
   allows artd/installd tmpfs map of that memfd.

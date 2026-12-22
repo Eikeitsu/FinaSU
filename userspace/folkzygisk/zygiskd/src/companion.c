@@ -28,6 +28,7 @@ struct zn_companion_module_abi {
 struct companion_module_thread_args {
   int fd;
   zygisk_companion_entry entry;
+  bool is_zn;
 };
 
 zygisk_companion_entry load_module(int fd, bool is_zn) {
@@ -75,6 +76,15 @@ void *entry_thread(void *arg) {
 
   int fd = args->fd;
   zygisk_companion_entry module_entry = args->entry;
+  bool is_zn = args->is_zn;
+
+  if (is_zn) {
+    free(args);
+
+    module_entry(fd);
+
+    return NULL;
+  }
 
   struct stat st0 = { 0 };
   if (fstat(fd, &st0) == -1) {
@@ -180,6 +190,7 @@ void companion_entry(int fd) {
 
     args->fd = client_fd;
     args->entry = module_entry;
+    args->is_zn = is_zn != 0;
 
     LOGI("New companion request.\n - Module name: %s\n - Client fd: %d\n", name, client_fd);
 

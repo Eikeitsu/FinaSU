@@ -18,6 +18,8 @@
 #include "daemon.h"
 #include "socket_utils.h"
 #include "utils.h"
+#include "folkzygisk_paths.h"
+#include "zn_manifest.h"
 
 #include "monitor.h"
 
@@ -521,105 +523,60 @@ static bool ensure_daemon_created(bool is_64bit) {
 
 #define APP_PROCESS "/system/bin/app_process"
 
+static struct zn_entry_list zn_entries = { NULL, 0 };
+static bool zn_entries_loaded = false;
+
+static void zn_entries_ensure_loaded(void) {
+  if (zn_entries_loaded) return;
+
+  zn_entries_loaded = zn_manifest_load(FOLKZYGISK_ZN_MODULES_DIR, &zn_entries);
+  if (zn_entries_loaded) {
+    LOGI("zn: loaded %zu manifest entries", zn_entries.count);
+  }
+}
+
 static bool match_zn_target(const char *program, bool *is_64bit) {
+  char normalized[PATH_MAX];
+  int elf_class = -1;
+
   if (!program || program[0] != '/') return false;
 
-  char resolved_program[PATH_MAX];
-  const char *prog = program;
-  if (realpath(program, resolved_program)) {
-    prog = resolved_program;
+  zn_entries_ensure_loaded();
+  if (zn_entries.count == 0) return false;
+
+  zn_normalize_program(program, normalized, sizeof(normalized));
+
+  for (size_t i = 0; i < zn_entries.count; i++) {
+    const struct zn_entry *entry = &zn_entries.items[i];
+
+    if (!zn_target_matches(entry->by_path, entry->target, normalized)) continue;
+
+    if (elf_class < 0) elf_class = zn_elf_class(normalized);
+    if (elf_class == 0) return false;
+    if (entry->elf_class != elf_class) continue;
+
+    *is_64bit = elf_class == ELFCLASS64;
+
+    return true;
   }
 
-  const char *base = strrchr(prog, '/');
-  base = base ? base + 1 : prog;
+  return false;
+}
 
-  DIR *dir = opendir("/data/adb/modules");
-  if (!dir) return false;
+extern int __system_property_get(const char *name, char *value);
 
-  bool matched = false;
-  struct dirent *entry;
-  while (!matched && (entry = readdir(dir)) != NULL) {
-    if (entry->d_type != DT_DIR) continue;
-    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+static bool hyperos_restart_allowed(void) {
+  char value[92] = { 0 };
 
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), "/data/adb/modules/%s/disable", entry->d_name);
-    if (access(path, F_OK) == 0) continue;
+  if (__system_property_get("sys.boot_completed", value) > 0 && strcmp(value, "1") == 0) {
+    LOGW("zn: boot already completed, not restarting hyos_spawner");
 
-    snprintf(path, sizeof(path), "/data/adb/modules/%s/remove", entry->d_name);
-    if (access(path, F_OK) == 0) continue;
-
-    snprintf(path, sizeof(path), "/data/adb/modules/%s/zn_modules.txt", entry->d_name);
-    FILE *fp = fopen(path, "r");
-    if (!fp) continue;
-
-    char line[PATH_MAX * 2];
-    while (fgets(line, sizeof(line), fp) != NULL) {
-      char *p = line;
-      while (*p == ' ' || *p == '\t') p++;
-      if (*p == '\0' || *p == '\n' || *p == '\r' || *p == '#') continue;
-
-      bool by_path = false;
-      if (strncmp(p, "path=", 5) == 0) {
-        by_path = true;
-        p += 5;
-      } else if (strncmp(p, "name=", 5) == 0) {
-        by_path = false;
-        p += 5;
-      } else {
-        continue;
-      }
-
-      char *target = p;
-      while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
-      if (*p == '\0' || *p == '\r' || *p == '\n') continue;
-      *p = '\0';
-
-      bool hit = false;
-      if (by_path) {
-        char resolved_target[PATH_MAX];
-        if (realpath(target, resolved_target)) {
-          hit = strcmp(prog, resolved_target) == 0;
-        } else {
-          hit = strcmp(prog, target) == 0 || strcmp(program, target) == 0;
-        }
-      } else {
-        hit = strcmp(base, target) == 0;
-      }
-      if (hit) {
-        matched = true;
-        break;
-      }
-    }
-
-    fclose(fp);
-  }
-
-  closedir(dir);
-  if (!matched) return false;
-
-  int fd = open(prog, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) fd = open(program, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
-
-  unsigned char ident[EI_NIDENT];
-  ssize_t n = read(fd, ident, sizeof(ident));
-  close(fd);
-
-  if (n != (ssize_t)sizeof(ident) || memcmp(ident, ELFMAG, SELFMAG) != 0) {
     return false;
   }
 
-  if (ident[EI_CLASS] == ELFCLASS64) {
-    *is_64bit = true;
-    return true;
-  }
-  if (ident[EI_CLASS] == ELFCLASS32) {
-    *is_64bit = false;
-    return true;
-  }
-  return false;
+  return true;
 }
+
 #define APP_PROCESS_64 APP_PROCESS "64"
 #define APP_PROCESS_32 APP_PROCESS "32"
 
@@ -1109,7 +1066,7 @@ void init_monitor() {
 
   {
     bool zn_64 = false;
-    if (match_zn_target("/system_ext/bin/hyos_spawner", &zn_64)) {
+    if (match_zn_target(FOLKZYGISK_ZN_HYPEROS_SPAWNER, &zn_64) && hyperos_restart_allowed()) {
       DIR *proc = opendir("/proc");
       if (proc) {
         struct dirent *de;
@@ -1125,7 +1082,7 @@ void init_monitor() {
           exe_buf[n] = '\0';
           const char *exe = exe_buf;
           if (realpath(exe_buf, exe_real)) exe = exe_real;
-          if (strcmp(exe, "/system_ext/bin/hyos_spawner") != 0) continue;
+          if (strcmp(exe, FOLKZYGISK_ZN_HYPEROS_SPAWNER) != 0) continue;
 
           char stat_path[64], stat_buf[256];
           snprintf(stat_path, sizeof(stat_path), "/proc/%ld/stat", p);
